@@ -136,6 +136,71 @@ def run_case(name):
             assert clients["anonymous"].get(path).status_code == 401
         assert admin.get(f"/api/subjects/{subject}").status_code == 200
 
+    def self_disable():
+        for user in ("admin", "second"):
+            response = clients[user].put(f"/api/accounts/{user}", json={
+                "role_id": "administrator", "enabled": False,
+            })
+            assert response.status_code == 409, response.text
+            assert response.json() == {"detail": "不能停用当前登录账号"}
+            assert clients[user].get("/api/me").status_code == 200
+        with Session(engine) as db:
+            assert all(db.get(Account, user).enabled for user in ("admin", "second"))
+            assert db.scalar(select(func.count()).select_from(Login)) == 3
+
+    def other_account_edits():
+        for user, role in (("second", "administrator"), ("operator", "operator")):
+            response = admin.put(f"/api/accounts/{user}", json={"role_id": role, "enabled": False})
+            assert response.status_code == 200, response.text
+            assert response.json()["enabled"] is False
+            assert clients[user].get("/api/me").status_code == 401
+            response = admin.put(f"/api/accounts/{user}", json={"role_id": role, "enabled": True})
+            assert response.status_code == 200, response.text
+            assert response.json()["enabled"] is True
+            assert clients[user].get("/api/me").status_code == 401
+        assert admin.get("/api/me").status_code == 200
+
+    def last_administrator():
+        from backend.db import Role
+        from backend.security import PERMISSIONS
+
+        with write() as db:
+            db.add(Role(id="account-manager", name="Fixture manager", permissions=list(PERMISSIONS)))
+        response = admin.put("/api/accounts/second", json={
+            "role_id": "account-manager", "enabled": True,
+        })
+        assert response.status_code == 200, response.text
+        response = clients["second"].put("/api/accounts/admin", json={
+            "role_id": "administrator", "enabled": False,
+        })
+        assert response.status_code == 409, response.text
+        assert response.json() == {"detail": "请保留至少一个启用的管理员"}
+        response = admin.put("/api/accounts/admin", json={"role_id": "operator", "enabled": True})
+        assert response.status_code == 409, response.text
+        assert response.json() == {"detail": "请保留至少一个启用的管理员"}
+        with Session(engine) as db:
+            assert db.get(Account, "admin").role_id == "administrator"
+            assert db.get(Account, "admin").enabled
+        assert admin.get("/api/me").status_code == 200
+
+    def self_password_change():
+        from backend.security import password_matches
+
+        password = "Fixture-new-password-42"
+        response = admin.put("/api/accounts/admin", json={
+            "role_id": "administrator", "enabled": True, "password": password,
+        })
+        assert response.status_code == 200, response.text
+        with Session(engine) as db:
+            account = db.get(Account, "admin")
+            assert account.enabled and password_matches(password, account.password)
+            assert db.scalar(select(func.count()).select_from(Login).where(
+                Login.account_id == "admin")) == 0
+        assert admin.get("/api/me").status_code == 401
+        response = admin.post("/api/login", json={"username": "admin", "password": password})
+        assert response.status_code == 200, response.text
+        assert admin.get("/api/me").status_code == 200
+
     def account_connections():
         response = admin.put("/api/agent/connection", json=connection)
         assert response.status_code == 200, response.text
@@ -225,6 +290,8 @@ def run_case(name):
 
     try:
         {"deletion": deletion, "live_add": live_add, "permissions": permissions,
+         "self_disable": self_disable, "other_account_edits": other_account_edits,
+         "last_administrator": last_administrator, "self_password_change": self_password_change,
          "account_connections": account_connections, "connection_test": connection_test,
          "dsh_connection": dsh_connection}[name]()
     finally:
@@ -250,6 +317,18 @@ class FeatureRouteTests(unittest.TestCase):
 
     def test_destructive_routes_require_write_permission(self):
         self.check_case("permissions")
+
+    def test_current_administrator_cannot_disable_self_with_another_admin_enabled(self):
+        self.check_case("self_disable")
+
+    def test_other_accounts_can_still_be_disabled_and_reenabled(self):
+        self.check_case("other_account_edits")
+
+    def test_last_enabled_administrator_cannot_be_demoted(self):
+        self.check_case("last_administrator")
+
+    def test_current_administrator_can_change_password_and_log_in_again(self):
+        self.check_case("self_password_change")
 
     def test_connection_keys_are_encrypted_and_account_scoped(self):
         self.check_case("account_connections")

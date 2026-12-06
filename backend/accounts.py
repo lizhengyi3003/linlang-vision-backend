@@ -111,6 +111,8 @@ def update_account(account_id: str, payload: AccountEdit, actor: Actor = Depends
             raise HTTPException(404, "找不到账号")
         allowed_role(db, account.role_id, actor)
         allowed_role(db, payload.role_id, actor)
+        if account.id == actor.id and not payload.enabled:
+            raise HTTPException(409, "不能停用当前登录账号")
         if account.enabled and account.role_id == "administrator" and (
             payload.role_id != "administrator" or not payload.enabled
         ):
