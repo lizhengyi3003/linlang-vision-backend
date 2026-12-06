@@ -2,15 +2,16 @@ import hashlib
 from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, StringConstraints, field_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing_extensions import Annotated
 
 from .db import Alert, Photo, Subject, Template, TemplateJob, engine, identifier, log, remove_files, timestamp, write
+from .personnel import PersonnelInput, TermId, allocate_code, apply_personnel, filter_subjects, personnel_views
 from .runtime import queue_job
 from .security import Actor, require
 from .settings import BATCH_LIMIT, DATA, MAX_IMAGE, PHOTO_LIMIT, DetectionMode
@@ -26,20 +27,27 @@ class SubjectEdit(BaseModel):
     notes: Annotated[str, StringConstraints(max_length=2000)] = ""
     enabled: bool = True
     mode: DetectionMode | None = None
+    personnel: PersonnelInput | None = None
 
 
 class SubjectCreate(SubjectEdit):
     code: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32,
-                                         pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+                                          pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")] | None = None
     mode: DetectionMode = "face"
 
+    @field_validator("code", mode="before")
+    @classmethod
+    def blank_code(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
-def subject_record(subject: Subject) -> dict:
+
+def subject_record(subject: Subject, personnel: dict | None) -> dict:
     return {
         "id": subject.id, "code": subject.code, "label": subject.label,
         "notes": subject.notes, "enabled": subject.enabled, "mode": subject.mode, "revision": subject.revision,
         "active_revision": subject.active_revision, "created_at": subject.created_at,
         "updated_at": subject.updated_at,
+        "personnel": personnel,
     }
 
 
@@ -51,22 +59,38 @@ def get_subject(db: Session, subject_id: str) -> Subject:
 
 
 @router.get("")
-def list_subjects(actor: Actor = Depends(read)):
+def list_subjects(actor: Actor = Depends(read), mode: DetectionMode | None = None, enabled: bool | None = None,
+                  q: Annotated[str | None, Query(max_length=80)] = None,
+                  person_type_id: TermId | None = None, department_id: TermId | None = None,
+                  position_id: TermId | None = None,
+                  tag_id: Annotated[list[TermId] | None, Query(max_length=20)] = None,
+                  unclassified: bool | None = None, include_subdepartments: bool = False):
     with Session(engine) as db:
-        return [subject_record(subject) for subject in db.scalars(
-            select(Subject).order_by(Subject.updated_at.desc())
-        )]
+        query = filter_subjects(db, select(Subject), q=q, person_type_id=person_type_id,
+                                department_id=department_id, position_id=position_id, tag_ids=tag_id or (),
+                                unclassified=unclassified, include_subdepartments=include_subdepartments)
+        if mode is not None:
+            query = query.where(Subject.mode == mode)
+        if enabled is not None:
+            query = query.where(Subject.enabled == enabled)
+        subjects = list(db.scalars(query.order_by(Subject.updated_at.desc())))
+        views = personnel_views(db, subjects)
+        return [subject_record(subject, views[subject.id]) for subject in subjects]
 
 
 @router.post("", status_code=201)
 def create_subject(payload: SubjectCreate, actor: Actor = Depends(edit)):
     try:
         with write() as db:
-            subject = Subject(**payload.model_dump())
+            values = payload.model_dump(exclude={"code", "personnel"})
+            subject = Subject(**values, code=payload.code or allocate_code(db, payload.mode))
             db.add(subject)
             db.flush()
+            apply_personnel(db, subject, payload.personnel)
+            db.flush()
             log(db, actor.username, "subject.create", subject.id)
-        return subject_record(subject)
+            result = subject_record(subject, personnel_views(db, [subject])[subject.id])
+        return result
     except IntegrityError as exc:
         raise HTTPException(409, "档案编号已存在") from exc
 
@@ -80,7 +104,7 @@ def subject_detail(subject_id: str, actor: Actor = Depends(read)):
         jobs = db.scalars(select(TemplateJob).where(TemplateJob.subject_id == subject_id)
                           .order_by(TemplateJob.created_at.desc()).limit(20)).all()
         return {
-            **subject_record(subject),
+            **subject_record(subject, personnel_views(db, [subject])[subject.id]),
             "photo_limit": PHOTO_LIMIT,
             "batch_limit": BATCH_LIMIT,
             "photos": [{"id": p.id, "filename": p.filename, "created_at": p.created_at} for p in photos],
@@ -94,18 +118,28 @@ def subject_detail(subject_id: str, actor: Actor = Depends(read)):
 async def update_subject(subject_id: str, payload: SubjectEdit, request: Request, actor: Actor = Depends(edit)):
     with write() as db:
         subject = get_subject(db, subject_id)
-        subject.label, subject.notes, subject.enabled = payload.label, payload.notes, payload.enabled
-        subject.updated_at = timestamp()
         changed_mode = payload.mode is not None and payload.mode != subject.mode
+        if changed_mode and payload.mode == "object" and "personnel" not in payload.model_fields_set:
+            view = personnel_views(db, [subject])[subject.id]
+            if view and any(view[key] for key in (
+                "external_code", "person_type_id", "department_id", "position_id", "tag_ids")):
+                raise HTTPException(422, "切换为物体档案前须显式清空人员分类")
         if changed_mode:
             subject.mode = payload.mode
+        if "personnel" in payload.model_fields_set or changed_mode:
+            apply_personnel(db, subject, payload.personnel)
+        subject.label, subject.notes, subject.enabled = payload.label, payload.notes, payload.enabled
+        subject.updated_at = timestamp()
+        if changed_mode:
             subject.active_revision = None
             queue_job(db, subject)
         log(db, actor.username, "subject.update", subject_id)
+        db.flush()
+        result = subject_record(subject, personnel_views(db, [subject])[subject.id])
     request.app.state.runtime.invalidate_gallery()
     if changed_mode:
         request.app.state.runtime.jobs_changed.set()
-    return subject_record(subject)
+    return result
 
 
 @router.delete("/{subject_id}", status_code=204)
