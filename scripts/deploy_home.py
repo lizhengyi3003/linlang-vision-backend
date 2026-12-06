@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -44,6 +45,41 @@ if not head or revisions != [(head,)]:
 
 def service(*args):
     subprocess.run(["systemctl", "--user", *args], check=True, timeout=35)
+
+
+def verify_loaded_service(current, sha):
+    """Check the manager's parsed configuration without logging its environment."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", UNIT, "--no-pager",
+             "--property=LoadState,WorkingDirectory,ExecStart,Environment"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Could not inspect loaded service configuration") from None
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    command = re.fullmatch(
+        r"\{ path=/bin/bash ; argv\[\]=/bin/bash "
+        + re.escape(str(current / "scripts/run.sh"))
+        + r" ; ignore_errors=no ; [^{}]*\}",
+        state.get("ExecStart", ""),
+    )
+    try:
+        releases = [item for item in shlex.split(state.get("Environment", ""))
+                    if item.startswith("APP_RELEASE_SHA=")]
+    except ValueError:
+        releases = []
+    checks = {
+        "LoadState": result.returncode == 0 and state.get("LoadState") == "loaded",
+        "WorkingDirectory": state.get("WorkingDirectory") == str(current),
+        "ExecStart": command is not None,
+        "APP_RELEASE_SHA": releases == [f"APP_RELEASE_SHA={sha}"],
+    }
+    print("Loaded service configuration: " + ", ".join(
+        f"{name}={'match' if matched else 'mismatch'}" for name, matched in checks.items()
+    ), flush=True)
+    if not all(checks.values()):
+        raise RuntimeError("Loaded service configuration does not match the release")
 
 
 def wait_ready(expected=None, timeout=120):
@@ -153,15 +189,18 @@ def activate(root, legacy, control, sha, source):
 
     override = (
         "[Service]\n"
-        f'WorkingDirectory="{current}"\n'
+        f"WorkingDirectory={current}\n"
         "ExecStart=\n"
         f'ExecStart=/bin/bash "{current}/scripts/run.sh"\n'
         f'Environment="APP_RELEASE_SHA={sha}"\n'
     ).encode()
+    restart_attempted = False
     try:
         atomic_link(current, candidate)
         atomic_file(dropin, override)
         service("daemon-reload")
+        verify_loaded_service(current, sha)
+        restart_attempted = True
         service("restart", UNIT)
         wait_ready(sha)
     except (Exception, KeyboardInterrupt) as failure:
@@ -174,7 +213,8 @@ def activate(root, legacy, control, sha, source):
                 atomic_link(current, previous_link)
                 atomic_file(dropin, previous_dropin)
             service("daemon-reload")
-            service("restart", UNIT)
+            if restart_attempted:
+                service("restart", UNIT)
             wait_ready(previous_sha)
         except (Exception, KeyboardInterrupt) as rollback_error:
             raise RuntimeError("Activation failed and previous service readiness was not verified") from rollback_error
