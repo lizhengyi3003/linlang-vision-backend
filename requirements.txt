@@ -1,0 +1,12 @@
+alembic==1.17.2
+fastapi==0.165.0
+httpx==0.29.0
+cryptography==46.0.3
+numpy==2.5.5
+opencv-python==5.1.0.95
+pillow==13.0.0
+python-dotenv==1.2.4
+python-multipart==0.0.34
+SQLAlchemy==2.0.45
+ultralytics==8.4.220
+uvicorn[standard]==0.54.0

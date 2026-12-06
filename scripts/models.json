@@ -1,0 +1,37 @@
+[
+  {
+    "file": "yolo11n.pt",
+    "source_repository_license": "AGPL-3.0",
+    "sha256": "0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
+    "source": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt",
+    "license": "https://github.com/ultralytics/ultralytics/blob/main/LICENSE"
+  },
+  {
+    "file": "efficientnet_b0_rwightman-7f5810bc.pth",
+    "source_repository_license": "BSD-3-Clause",
+    "sha256": "7f5810bc96def8f7552d5b7e68d53c4786f81167d28291b21c0d90e1fca14934",
+    "source": "https://download.pytorch.org/models/efficientnet_b0_rwightman-7f5810bc.pth",
+    "license": "https://github.com/pytorch/vision/blob/main/LICENSE"
+  },
+  {
+    "file": "yolov11n-face.pt",
+    "source_repository_license": "GPL-3.0",
+    "sha256": "9420a9d4933940d2202f511d45df1750e3c1546dd9efc7a3985caae3bbbf7ed2",
+    "source": "https://github.com/akanametov/yolo-face/releases/download/1.0.0/yolov11n-face.pt",
+    "license": "https://github.com/akanametov/yolo-face/blob/dev/LICENSE"
+  },
+  {
+    "file": "face_detection_yunet_2026may.onnx",
+    "source_repository_license": "MIT",
+    "sha256": "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
+    "source": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2026may.onnx",
+    "license": "https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/LICENSE"
+  },
+  {
+    "file": "face_recognition_sface_2021dec.onnx",
+    "source_repository_license": "Apache-2.0",
+    "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+    "source": "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx",
+    "license": "https://github.com/opencv/opencv_zoo/blob/main/models/face_recognition_sface/LICENSE"
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "name": "linlang-dsh-runtime",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.9.0 <25" },
+  "scripts": { "test": "node --test bridge.test.mjs" },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.5"
+  }
+}
