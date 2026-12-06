@@ -329,6 +329,98 @@ def run_case(name):
         assert len({r["id"] for r in results}) == len({r["code"] for r in results}) == 18
         assert count(Subject) == 20
 
+    def dictionary_sqlite_uniqueness():
+        parent = term("department", "约束父部门")
+        for index, parent_id in enumerate((None, parent["id"])):
+            current = term("department", "Scoped Name", parent_id=parent_id)
+            before_terms, before_audit = count(PersonnelTerm), count(Audit)
+            # Bypass the HTTP handler: a real SQLite expression index must
+            # reject the duplicate even when the scope's parent is NULL.
+            try:
+                with write() as db:
+                    db.add(PersonnelTerm(id=f"duplicate-scope-{index}", kind="department",
+                                         name="SCOPED NAME", name_key="scoped name", parent_id=parent_id))
+                    db.flush()
+            except IntegrityError:
+                pass
+            else:
+                raise AssertionError("SQLite did not enforce scoped dictionary uniqueness")
+            failure = request("POST", f"{base}/department", status=409,
+                              json={"name": " scoped name ", "parent_id": parent_id})
+            assert failure == {"detail": "同类别同上级的分类名称已存在"}
+            assert (count(PersonnelTerm), count(Audit)) == (before_terms, before_audit)
+            other = term("department", "Distinct Name", parent_id=parent_id)
+            request("PUT", f"{base}/department/{other['id']}", status=409,
+                    json={"name": "SCOPED NAME", "parent_id": parent_id})
+            with Session(engine) as db:
+                assert db.get(PersonnelTerm, current["id"]).name == "Scoped Name"
+                assert db.get(PersonnelTerm, other["id"]).name == "Distinct Name"
+        with engine.connect() as connection:
+            definition = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_personnel_term_name'").scalar()
+            assert "coalesce(parent_id, '')" in definition.lower()
+            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+    def concurrent_dictionary_names():
+        parent = term("department", "并发父部门")
+        for parent_id in (None, parent["id"]):
+            barrier = Barrier(6)
+            before_terms, before_audit = count(PersonnelTerm), count(Audit)
+
+            def add(index):
+                local = client()
+                try:
+                    barrier.wait(timeout=15)
+                    response = local.post(f"{base}/department", json={
+                        "name": ("Race-Name", " RACE-NAME ", "race-name")[index % 3], "parent_id": parent_id,
+                    })
+                    return response.status_code, response.json()
+                finally:
+                    local.close()
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(add, range(6)))
+            assert sorted(status for status, _ in results) == [201, 409, 409, 409, 409, 409], results
+            assert all(body == {"detail": "同类别同上级的分类名称已存在"}
+                       for status, body in results if status == 409)
+            assert (count(PersonnelTerm), count(Audit)) == (before_terms + 1, before_audit + 1)
+            with Session(engine) as db:
+                assert db.scalar(select(func.count()).select_from(PersonnelTerm).where(
+                    PersonnelTerm.kind == "department", PersonnelTerm.parent_id == parent_id,
+                    PersonnelTerm.name_key == "race-name")) == 1
+
+    def duplicate_code_rollback_and_reference_numbers():
+        tag = term("tag", "编号回滚标签")
+        edit(personnel={"external_code": "LEGACY-REF", "person_type_id": "person_type_internal", "tag_ids": [tag["id"]]})
+        tables = ("subjects", "personnel_profiles", "personnel_tags", "photos", "photo_features",
+                  "template_jobs", "templates", "alerts", "audit")
+
+        def snapshot():
+            with engine.connect() as connection:
+                return {table: connection.exec_driver_sql(f"SELECT * FROM {table} ORDER BY 1, 2").all()
+                        for table in tables}
+
+        before = snapshot()
+        for _ in range(2):
+            failure = request("POST", "/api/subjects", status=409, json={
+                "code": "LEGACY-001", "label": "不能覆盖旧档案", "personnel": {
+                    "external_code": "REF-SHARED", "person_type_id": "person_type_external", "tag_ids": [tag["id"]],
+                },
+            })
+            assert failure == {"detail": "档案编号已存在"} and snapshot() == before
+        legacy_intact()
+        first = create(label="同参考号甲", personnel={"external_code": "REF-SHARED"})
+        second = create(label="同参考号乙", personnel={"external_code": "REF-SHARED"})
+        assert first["id"] != second["id"] and first["code"] != second["code"]
+        assert query(q="REF-SHARED") == {first["id"], second["id"]}
+        saved_second = detail(second["id"])
+        edit(first["id"], label="只按内部ID更新甲")
+        assert detail(second["id"]) == saved_second
+        request("GET", "/api/subjects/REF-SHARED", status=404)
+        request("PUT", "/api/subjects/REF-SHARED", status=404, json={"label": "不能按工号更新"})
+        assert detail(second["id"]) == saved_second
+        legacy_intact()
+
     def collisions_and_input():
         create(code="P-" + "A" * 20)
         before = count(Subject)
@@ -418,6 +510,9 @@ class PersonnelTests(unittest.TestCase):
     def test_objects_cannot_acquire_personnel_metadata(self): self.check_case("mode_separation")
     def test_subject_delete_cascades_metadata_and_preserves_alert_snapshots(self): self.check_case("deletion_cleanup")
     def test_parallel_auto_codes_are_unique(self): self.check_case("concurrent_codes")
+    def test_dictionary_sqlite_uniqueness_at_root_and_parent(self): self.check_case("dictionary_sqlite_uniqueness")
+    def test_parallel_dictionary_names_are_rejected_at_root_and_parent(self): self.check_case("concurrent_dictionary_names")
+    def test_duplicate_explicit_code_rolls_back_and_reference_numbers_do_not_locate(self): self.check_case("duplicate_code_rollback_and_reference_numbers")
     def test_identifier_collisions_and_invalid_payloads_fail_cleanly(self): self.check_case("collisions_and_input")
     def test_upgrade_downgrade_preserves_legacy_schema_and_relationships(self): self.check_case("migration_roundtrip")
     def test_invalid_edits_are_atomic_and_database_references_are_enforced(self): self.check_case("failed_writes_atomic")
