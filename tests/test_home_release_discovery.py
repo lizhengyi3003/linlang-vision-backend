@@ -481,6 +481,148 @@ class DiscoveryTests(unittest.TestCase):
         self.reject("replay", lambda: self.session().discover())
         self.assertEqual(self.e.downloads, [])
 
+    def test_p2_close_inside_artifact_read_stops_continuation_and_cannot_replay(self):
+        s = self.session()
+        discovered = s.discover()
+        calls_at_close = []
+        def read(ident):
+            data = self.e.read_artifact(ident)
+            s.close()
+            calls_at_close.append(len(self.e.calls))
+            return data
+        s._read_artifact = read
+        self.reject("invalid_phase", lambda: s.prepare(discovered))
+        self.assertEqual(self.e.downloads, [77])
+        self.assertEqual(len(self.e.calls), calls_at_close[0])
+        self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                         [["finish", "abandoned"]])
+        self.assertEqual(s._phase, "closed")
+        self.reject("replay", lambda: self.session(request=replace(
+            self.request, request_id="e" * 64)).discover())
+
+    def test_p2_close_inside_discovery_read_never_returns_metadata_or_revives(self):
+        s = self.session()
+        def read(path):
+            data = self.e.read_json(path)
+            s.close()
+            return data
+        s._read_json = read
+        self.reject("invalid_phase", s.discover)
+        self.assertEqual(len(self.e.calls), 1)
+        self.assertEqual(self.e.downloads, [])
+        self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                         [["finish", "abandoned"]])
+        self.assertEqual(s._phase, "closed")
+        self.reject("invalid_phase", s.discover)
+        self.reject("replay", lambda: self.session().discover())
+
+    def test_p2_final_ack_run_age_equality_and_overrun_reject_without_refund(self):
+        self.bindings = replace(self.bindings, expires_at=NOW + timedelta(hours=4))
+        for delta in (timedelta(), timedelta(microseconds=1)):
+            with self.subTest(delta=delta):
+                self.setUp_fresh_store()
+                self.clock.wall = NOW
+                s = self.session()
+                discovered = s.discover()
+                run_expiry = vr.timestamp(self.e.api["/actions/runs/42"]["updated_at"]) + timedelta(
+                    seconds=self.bindings.max_run_age_seconds)
+                self.assertEqual(discovered.expires_at, run_expiry)
+                self.clock.wall = run_expiry - timedelta(milliseconds=1)
+                self.store.finish_hook = lambda: setattr(self.clock, "wall", run_expiry + delta)
+                self.reject("run_stale", lambda: s.prepare(discovered))
+                self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                                 [["finish", "prepared"]])
+                self.assertIsNone(self.store.active)
+                self.reject("replay", lambda: self.session().discover())
+
+    def test_p2_final_ack_artifact_equality_and_overrun_reject_without_refund(self):
+        expiry = NOW + timedelta(seconds=30)
+        self.e.artifact["expires_at"] = expiry.isoformat().replace("+00:00", "Z")
+        for delta in (timedelta(), timedelta(microseconds=1)):
+            with self.subTest(delta=delta):
+                self.setUp_fresh_store()
+                self.clock.wall = NOW
+                s = self.session()
+                discovered = s.discover()
+                self.assertEqual(discovered.expires_at, expiry)
+                self.clock.wall = expiry - timedelta(milliseconds=1)
+                self.store.finish_hook = lambda: setattr(self.clock, "wall", expiry + delta)
+                self.reject("run_stale", lambda: s.prepare(discovered))
+                self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                                 [["finish", "prepared"]])
+                self.assertIsNone(self.store.active)
+                self.reject("replay", lambda: self.session().discover())
+
+    def test_p2_accepted_prepared_at_is_post_ack_time_before_selected_expiry(self):
+        for source in ("run_age", "artifact"):
+            with self.subTest(source=source):
+                self.setUp_fresh_store()
+                self.clock.wall = NOW
+                self.e = classification_evidence()
+                if source == "artifact":
+                    self.e.artifact["expires_at"] = (NOW + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+                s = self.session()
+                discovered = s.discover()
+                before = discovered.expires_at - timedelta(milliseconds=1)
+                after = discovered.expires_at - timedelta(microseconds=1)
+                self.clock.wall = before
+                self.store.finish_hook = lambda: setattr(self.clock, "wall", after)
+                prepared = s.prepare(discovered)
+                self.assertEqual(prepared.prepared_at, after)
+                self.assertNotEqual(prepared.prepared_at, before)
+                self.assertFalse(prepared.activation_authorized)
+                self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                                 [["finish", "prepared"]])
+
+    def test_p2_clock_or_check_callback_close_cannot_resume_preparation(self):
+        for source in ("monotonic", "cancelled", "now", "check"):
+            with self.subTest(source=source):
+                self.setUp_fresh_store()
+                self.e = classification_evidence()
+                s = self.session()
+                discovered = s.discover()
+                original = {"monotonic": lambda: self.clock.tick,
+                            "cancelled": lambda: False,
+                            "now": lambda: self.clock.wall,
+                            "check": lambda: None}[source]
+                def callback():
+                    s.close()
+                    return original()
+                if source == "check":
+                    self.store.check_hook = callback
+                else:
+                    setattr(s, "_" + source, callback)
+                before = len(self.e.calls)
+                self.reject("invalid_phase", lambda: s.prepare(discovered))
+                self.assertEqual(len(self.e.calls), before)
+                self.assertEqual(self.e.downloads, [])
+                self.assertEqual(s._phase, "closed")
+                self.assertNotIn(["finish", "prepared"], self.store.events)
+
+    def test_p2_replaced_equal_claim_is_not_the_original_active_claim(self):
+        s = self.session()
+        discovered = s.discover()
+        def read(path):
+            data = self.e.read_json(path)
+            s._claim = replace(s._claim)
+            return data
+        s._read_json = read
+        before = len(self.e.calls)
+        self.reject("claim_lost", lambda: s.prepare(discovered))
+        self.assertEqual(len(self.e.calls), before + 1)
+        self.assertEqual(self.e.downloads, [])
+        self.assertNotIn(["finish", "prepared"], self.store.events)
+
+    def test_p2_close_during_prepared_ack_preserves_ack_but_rejects_result(self):
+        s = self.session()
+        discovered = s.discover()
+        self.store.finish_hook = s.close
+        self.reject("invalid_phase", lambda: s.prepare(discovered))
+        self.assertEqual(s._phase, "closed")
+        self.assertEqual([e for e in self.store.events if e[0] == "finish"],
+                         [["finish", "prepared"]])
+        self.assertIsNone(self.store.active)
+
     def test_existing_c1_fixed_paths_can_run_complete_flow_with_synthetic_exchange(self):
         def exchange(url, headers, limit, deadline):
             self.assertLessEqual(limit, vr.MAX_ARCHIVE)

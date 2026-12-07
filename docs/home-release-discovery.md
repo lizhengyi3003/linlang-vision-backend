@@ -96,11 +96,22 @@ request_key) -> DiscoveryClaim`、`check(claim) -> bool`、`finish(claim, outcom
 组合方须保证不超过本 session 的剩余预算；默认 C1 网络 worker 既有硬停滞隔离不变。
 没有 sleep、无限轮询、自动 retry、任务接管或异常后继续 prepare。
 
+关闭和失败是不可复活的终态。外部 API、clock、cancel、claim/check 回调返回后，
+须仍是同一个 operation phase 和原始已发 claim；None 或同值替换对象不能充当活 claim。
+在 read 回调中调用 close 会只结算本次 abandoned，原 discover/prepare 续体不能再读 API
+或返回成功。claim 回调内关闭但新 claim 尚未交回时，不猜归属或二次结算，未决留给 store。
+这些检查是同步合作边界，不声称任意线程硬取消或原子 CAS。
+
 所有异常只露固定 code；API/HTTP/JSON/OS 异常正文、URL、凭据都不透出。已知 callback
 失败在本 session 内锁存，旧核心的异常清洗不会让已知取消/失权消失。失败时保留 primary
 code，若状态收尾也失败，`state_release_failed=True` 单独标注，不以收尾错误覆盖 primary。
 最终 finish ACK 若迟到/取消，已消费请求仍不退还，且不返回 prepared；安装方需保留
 这种“状态可能已终结但调用未接受结果”的证据，不能据事件文本自动激活。
+prepared 结算必须来自本次原 claim 的精确 True ACK；结算前分离活 claim，防止 close/
+失败重入而重复 finish。ACK 与结果接受是两件事：ACK 后重新读取 timegate，严格小于
+同一个选定 expiry（artifact/config/run-age 最早值，相等亦拒）；成功 prepared_at
+采用这次 ACK 后的时间。即使已 ACK prepared，期间 close、期限越界或其它接受门失败
+仍不交结果，不退款/重 claim/补写 failed ACK；原 ACK 记录与终态拒绝证据保留。
 
 ## 验证与未交付门
 

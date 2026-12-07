@@ -176,6 +176,8 @@ class DiscoverySession:
         self._store, self._read_json, self._read_artifact = store, read_json, read_artifact
         self._monotonic, self._now, self._cancelled = monotonic, now, cancelled
         self._claim = self._discovered = None
+        self._issued_claim = self._finish_ack = None
+        self._terminal = False
         self._callback_failure = None
         self._phase = "new"
         self._last_wall = None
@@ -183,9 +185,30 @@ class DiscoverySession:
         self.deadline = self._last_tick + total_timeout
         self._checkpoint()
 
+    def _resume(self, phase, claim):
+        _need(not self._terminal and self._phase == phase, "invalid_phase")
+        _need(self._claim is claim, "claim_lost")
+        if phase in {"discovering", "discovered", "preparing"}:
+            _need(claim is not None and claim is self._issued_claim, "claim_lost")
+        if phase == "finalizing":
+            _need(claim is None and self._finish_ack is not None
+                  and self._finish_ack[0] is self._issued_claim
+                  and self._finish_ack[1] == "prepared", "store_hold")
+
+    def _context(self):
+        context = self._phase, self._claim
+        self._resume(*context)
+        return context
+
+    def _checked_callback(self, callback, *arguments):
+        context = self._context()
+        value = callback(*arguments)
+        self._resume(*context)
+        return value
+
     def _tick(self):
         try:
-            tick = self._monotonic()
+            tick = self._checked_callback(self._monotonic)
             _need(type(tick) in {int, float} and math.isfinite(tick), "invalid_clock")
             return tick
         except DiscoveryError:
@@ -201,10 +224,10 @@ class DiscoverySession:
             _need(tick >= self._last_tick, "clock_reversed")
             self._last_tick = tick
             _need(tick < self.deadline, "deadline")
-            cancelled = self._cancelled()
+            cancelled = self._checked_callback(self._cancelled)
             _need(type(cancelled) is bool, "invalid_callbacks")
             _need(not cancelled, "cancelled")
-            wall = _utc(self._now())
+            wall = _utc(self._checked_callback(self._now))
             _need(self._last_wall is None or wall >= self._last_wall, "clock_reversed")
             self._last_wall = wall
             _need(_utc(self.bindings.not_before) <= wall < _utc(self.bindings.expires_at),
@@ -216,15 +239,18 @@ class DiscoverySession:
             raise DiscoveryError("invalid_clock") from None
 
     def _checkpoint(self):
+        context = self._context()
         wall = self._timegate()
+        self._resume(*context)
         if self._claim is not None:
             try:
-                _need(self._store.check(self._claim) is True, "claim_lost")
+                _need(self._checked_callback(self._store.check, self._claim) is True, "claim_lost")
             except DiscoveryError:
                 raise
             except Exception:
                 raise DiscoveryError("store_failed") from None
             wall = self._timegate()
+            self._resume(*context)
         return wall
 
     def _call(self, callback, argument):
@@ -232,7 +258,7 @@ class DiscoverySession:
             if self._callback_failure is not None:
                 raise DiscoveryError(self._callback_failure)
             self._checkpoint()
-            value = callback(argument)
+            value = self._checked_callback(callback, argument)
             self._checkpoint()
             return value
         except DiscoveryError as error:
@@ -325,28 +351,44 @@ class DiscoverySession:
         return selection, fingerprint, expires
 
     def _finish(self, outcome):
-        claim, self._claim = self._claim, None
+        claim = self._claim
+        if outcome == "prepared":
+            self._resume("preparing", claim)
+            _need(claim is not None, "claim_lost")
+            self._phase = "finalizing"
         if claim is not None:
+            _need(claim is self._issued_claim, "claim_lost")
+            # Detach before the callback: close/failure must not issue a second finish.
+            self._claim = None
             try:
-                _need(self._store.finish(claim, outcome) is True, "store_hold")
+                acknowledged = self._store.finish(claim, outcome)
             except Exception:
                 raise DiscoveryError("store_hold") from None
+            _need(acknowledged is True, "store_hold")
+            acknowledgement = (claim, outcome)
+            self._finish_ack = acknowledgement  # retain even if result acceptance fails
+            if outcome == "prepared":
+                self._resume("finalizing", None)
+            return acknowledgement
 
     def _failed(self, error):
-        self._phase = "failed"
-        try:
-            self._finish("failed")
-        except DiscoveryError:
-            error.state_release_failed = True
+        if not self._terminal:
+            self._terminal = True
+            self._phase = "failed"
+            try:
+                self._finish("failed")
+            except DiscoveryError:
+                error.state_release_failed = True
         return error
 
     def discover(self):
         try:
             _need(self._phase == "new", "invalid_phase")
-            self._phase = "discovering"
+            self._phase = "claiming"
             self._checkpoint()
             try:
-                claim = self._store.claim(self.scope_key, self.configuration_key, self.request_key)
+                claim = self._checked_callback(self._store.claim, self.scope_key,
+                                               self.configuration_key, self.request_key)
             except DiscoveryError:
                 raise
             except Exception:
@@ -354,7 +396,8 @@ class DiscoverySession:
             _need(type(claim) is DiscoveryClaim and claim.scope_key == self.scope_key
                   and claim.configuration_key == self.configuration_key
                   and claim.request_key == self.request_key and vr.sha(claim.token, 64), "invalid_claim")
-            self._claim = claim
+            self._claim = self._issued_claim = claim
+            self._phase = "discovering"
             self._checkpoint()
             selection, digest, expiry = self._metadata()
             self._discovered = DiscoveredRelease(selection, self.configuration_key, self.request_key,
@@ -390,9 +433,12 @@ class DiscoverySession:
             _need((selection2, digest2, expiry2) == (selection, digest, expiry), "metadata_changed")
             wall = self._checkpoint()
             _need(wall < expiry, "run_stale")
-            self._finish("prepared")
-            self._timegate()  # no claimed success when the final ACK returned late/cancelled
+            acknowledgement = self._finish("prepared")
+            wall = self._timegate()  # acceptance timestamp is after the exact ACK
+            _need(wall < expiry, "run_stale")
+            _need(acknowledgement is self._finish_ack, "store_hold")
             self._phase = "prepared"
+            self._terminal = True
             return PreparedRelease(discovered, verified, wall)
         except Exception as error:
             fixed = error if isinstance(error, DiscoveryError) else DiscoveryError("verification_failed")
@@ -400,6 +446,7 @@ class DiscoverySession:
 
     def close(self):
         """Abandon pending metadata; no retries, candidate output or grant refund."""
-        if self._phase not in {"prepared", "failed", "closed"}:
+        if not self._terminal:
+            self._terminal = True
             self._phase = "closed"
             self._finish("abandoned")
