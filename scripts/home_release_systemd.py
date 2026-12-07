@@ -626,6 +626,7 @@ class LoopbackHealth:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setblocking(False)
         try:
+            budget.remaining()  # Cancellation must precede even the loopback connect.
             result = sock.connect_ex(("127.0.0.1", self.port))
             need(result in {0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY}, "health_connect")
             with selectors.DefaultSelector() as selector:

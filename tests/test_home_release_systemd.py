@@ -585,16 +585,22 @@ class ReaderTests(unittest.TestCase):
 
 
 @contextmanager
-def server(response, delay=0):
+def server(response, delay=0, request_expected=True):
     """Bounded own numeric-loopback socket only; never port8000/real service."""
-    listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(1)
-    stop=threading.Event();errors=[]
+    listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(.05)
+    stop=threading.Event();errors=[];requests=[]
     def run():
         try:
-            conn,_=listener.accept()
+            while not stop.is_set():
+                try:
+                    conn,_=listener.accept()
+                    break
+                except socket.timeout:continue
+            else:return
             with conn:
                 conn.settimeout(1);request=conn.recv(4096)
-                if not request.startswith(b'GET /_internal/health HTTP/1.1\r\n'):
+                if request:requests.append(request)
+                if request and not request.startswith(b'GET /_internal/health HTTP/1.1\r\n'):
                     errors.append('bad_fixed_request')
                 if not stop.wait(delay):conn.sendall(response)
         except (OSError,TimeoutError):pass
@@ -603,6 +609,7 @@ def server(response, delay=0):
     finally:
         stop.set();listener.close();worker.join(1.1)
         if worker.is_alive() or errors:raise AssertionError('fake_server_not_clean')
+        if len(requests)!=(1 if request_expected else 0):raise AssertionError('fake_request_count')
 
 
 def response(body, status=b'200 OK', headers=b'Content-Type: application/json\r\n'):
@@ -612,7 +619,7 @@ def response(body, status=b'200 OK', headers=b'Content-Type: application/json\r\
 @unittest.skipUnless(os.name=='posix','Linux evidence required')
 class HealthTests(unittest.TestCase):
     def sample(self, wire, delay=0, seconds=1, cancel=False):
-        with server(wire,delay) as port:
+        with server(wire,delay,request_expected=not cancel) as port:
             sampler=m.LoopbackHealth(port,monotonic=time.monotonic,cancelled=lambda:cancel)
             return sampler(None,Call('fake','health',time.monotonic()+seconds,None))
 
