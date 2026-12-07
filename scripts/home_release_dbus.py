@@ -35,6 +35,7 @@ JOB_PREFIX = MANAGER + "/job/"
 MAX_EVENTS = 64
 MAX_MESSAGE = 65536
 MAX_OPERATIONS = 4
+MAX_REPLY_PROFILES = 64
 MATCHES = (
     "type='signal',sender='org.freedesktop.systemd1',path='/org/freedesktop/systemd1',interface='org.freedesktop.systemd1.Manager'",
     "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.systemd1'",
@@ -85,6 +86,13 @@ class Reply:
     body: tuple
     fds: int = 0
     kind: str = "method_return"
+
+
+@dataclass(frozen=True)
+class _ReplyProfile:
+    sender: str
+    signature: str
+    member: str
 
 
 @dataclass(frozen=True)
@@ -163,29 +171,102 @@ class FastTransport:
         self.loop = asyncio.new_event_loop()
         self.events = queue.Queue(maxsize=MAX_EVENTS)
         self.error, self.bus, self.closed = None, None, False
+        self._profiles, self._received = {}, set()
+        self._unique_name = None
+        self._recheck, self._call_deadline = None, None
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True,
                                        name="linlang-owned-control-bus")
         self.thread.start()
 
+    def _fault(self, code):
+        if self.error is None:
+            self.error = code
+
+    def bind_recheck(self, callback, deadline):
+        # Provider owns this trusted callback; not a candidate/standalone grant.
+        need(callable(callback) and not self.closed and self.error is None, "transport_guard_required")
+        self._recheck, self._call_deadline = callback, deadline
+
+    def _continuation(self, deadline):
+        need(not self.closed and self.error is None and self.clock() < deadline, "transport_hold_or_deadline")
+        if self._recheck is not None:
+            need(deadline == self._call_deadline, "transport_call_deadline_changed")
+            self._recheck()
+        need(not self.closed and self.error is None and self.clock() < deadline, "transport_hold_or_deadline")
+
+    def _profile(self, serial, sender, signature, member):
+        need(integer(serial, 1, 2**32-1) and serial not in self._profiles
+             and len(self._profiles) < MAX_REPLY_PROFILES, "reply_profile_limit_or_serial_reuse")
+        self._profiles[serial] = _ReplyProfile(sender, signature, member)
+
+    def _reply(self, msg):
+        """Runs before the library's reply_serial router; never consumes a reply.
+
+        Retain only bounded expected metadata and received serials, not raw frames.
+        ERROR responses are operation failures, never accepted normal ACKs.
+        """
+        try:
+            serial = msg.reply_serial
+            need(self.error is None and integer(serial, 1, 2**32-1)
+                 and serial in self._profiles and serial not in self._received,
+                 "unexpected_or_duplicate_reply")
+            profile = self._profiles[serial]
+            body = _tuple(msg.body)
+            need(msg.message_type == self.MessageType.METHOD_RETURN and msg.sender == profile.sender
+                 and str(msg.signature) == profile.signature and len(msg.unix_fds) == 0,
+                 "reply_header_profile")
+            _shape((msg.sender, str(msg.signature), body))
+            if profile.signature == "":
+                need(body == (), "empty_reply_body")
+            elif profile.signature == "u":
+                need(len(body) == 1 and integer(body[0], 0, 2**32-1), "uid_reply_body")
+            elif profile.signature == "s":
+                need(len(body) == 1 and type(body[0]) is str
+                     and re.fullmatch(r":[0-9]+\.[0-9]+", body[0]), "owner_reply_body")
+            elif profile.signature == "o":
+                need(len(body) == 1 and type(body[0]) is str
+                     and re.fullmatch(re.escape(JOB_PREFIX) + r"[1-9][0-9]{0,9}", body[0]), "job_reply_body")
+            if profile.member == "Hello":
+                need(self._unique_name is None and msg.destination == body[0], "hello_destination")
+                self._unique_name = body[0]
+            else:
+                need(self._unique_name is not None and msg.destination == self._unique_name,
+                     "reply_destination")
+            self._received.add(serial)
+        except Exception:
+            self._fault("reply_profile_invalid_or_duplicate")
+
     def _wait(self, coro, deadline):
         try:
-            need(not self.closed and self.error is None, "transport_hold")
+            self._continuation(deadline)
             left = deadline - self.clock()
             need(left > 0, "deadline_exceeded")
         except BaseException:
             coro.close()
             raise
         async def limited():
-            return await asyncio.wait_for(coro, max(0.001, deadline - self.clock()))
+            entered = False
+            try:
+                self._continuation(deadline)
+                entered = True
+                result = await asyncio.wait_for(coro, max(0.001, deadline - self.clock()))
+                self._continuation(deadline)
+                return result
+            finally:
+                if not entered:
+                    coro.close()
         future = asyncio.run_coroutine_threadsafe(limited(), self.loop)
         try:
             return future.result(timeout=left)
         except BaseException:
             future.cancel()
-            self.error = "transport_uncertain"
+            self._fault("transport_uncertain")
             raise
 
     def _message(self, msg):
+        if msg.message_type in {self.MessageType.METHOD_RETURN, self.MessageType.ERROR}:
+            self._reply(msg)
+            return
         if msg.message_type != self.MessageType.SIGNAL:
             return
         if not (msg.interface == SERVICE + ".Manager"
@@ -198,14 +279,21 @@ class FastTransport:
             need(event.fds == 0, "unexpected_fd")
             self.events.put_nowait(event)
         except Exception:
-            self.error = "incoming_message_invalid_or_overflow"
+            self._fault("incoming_message_invalid_or_overflow")
 
     def open(self, endpoint, deadline):
         async def connect():
+            self._continuation(deadline)
             self.bus = self.MessageBus(bus_address=endpoint, negotiate_unix_fd=False,
                                        auth_timeout=max(0.001, deadline - self.clock()))
             self.bus.add_message_handler(self._message)
+            # Exact pinned 5.2.0 fresh MessageBus starts its internal Hello at1.
+            # A different handshake fails closed; do not learn arbitrary serials.
+            self._profile(1, BROKER, "s", "Hello")
+            self._continuation(deadline)
             await self.bus.connect()
+            self._continuation(deadline)
+            need(1 in self._received and self.bus.unique_name == self._unique_name, "hello_ack_missing")
             # Exact 5.2.0 private socket attribute: separately qualified before use.
             peer = self.bus._sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             return struct.unpack("3i", peer)[1]
@@ -213,15 +301,25 @@ class FastTransport:
 
     def next_serial(self, deadline):
         async def reserve():
-            return self.bus.next_serial()
+            self._continuation(deadline)
+            serial = self.bus.next_serial()
+            self._continuation(deadline)
+            return serial
         return self._wait(reserve(), deadline)
 
     def exchange(self, destination, path, interface, member, signature, body, serial, deadline):
         need(_request_allowed(destination, path, interface, member, signature, body), "method_not_allowed")
         async def call():
+            self._continuation(deadline)
+            expected = {"GetNameOwner":"s", "GetConnectionUnixUser":"u", "AddMatch":"",
+                        "Subscribe":"", "Reload":"", "RestartUnit":"o"}[member]
+            self._profile(serial, destination, expected, member)
             msg = self.Message(destination=destination, path=path, interface=interface,
                                member=member, signature=signature, body=list(body), serial=serial)
+            self._continuation(deadline)
             result = await self.bus.call(msg)
+            self._continuation(deadline)
+            need(serial in self._received, "reply_callback_ack_missing")
             _shape(_tuple(result.body))
             return Reply(result.reply_serial, result.sender, str(result.signature),
                          _tuple(result.body), len(result.unix_fds),
@@ -290,9 +388,12 @@ class Provider:
         self.last_clock = value
         return value
 
-    def _gate(self, call, capability=True):
+    def _gate(self, call, capability=True, wire=False):
         need(self.hold is None and not self.closed and os.getpid() == self.pid
-             and threading.get_ident() == self.thread, "permanent_hold_or_session_context")
+             and (threading.get_ident() == self.thread
+                  or (wire and type(self.transport) is FastTransport
+                      and threading.get_ident() == self.transport.thread.ident)),
+             "permanent_hold_or_session_context")
         need(type(call) is Call and call.transaction_id == self.guard.transaction_id,
              "call_scope_mismatch")
         budget = Budget(call, self._time, self.cancelled)
@@ -339,9 +440,11 @@ class Provider:
     def _rpc(self, call, destination, path, interface, member, signature="", body=(), expected=""):
         budget, _ = self._gate(call)
         self._endpoint(budget)
+        self._bind_transport_call(call)
         serial = self.transport.next_serial(call.deadline)
         need(integer(serial, 1, 2**32-1) and serial not in self.serials, "request_serial_reused")
         self.serials.add(serial)
+        self._gate(call)  # Preparation callbacks may finish after cancellation/revocation.
         result = self.transport.exchange(destination, path, interface, member, signature, body, serial, call.deadline)
         self._gate(call)
         need(type(result) is Reply and result.kind == "method_return" and type(result.fds) is int and result.fds == 0
@@ -350,12 +453,20 @@ class Provider:
         _shape(result.body)
         return serial, result
 
+    def _bind_transport_call(self, call):
+        if type(self.transport) is FastTransport:
+            # The outer owner is blocked while this exact owned loop checks the
+            # same real lease/NP1/domain. No concurrent store mutation/re-entrant API.
+            self.transport.bind_recheck(lambda: self._gate(call, wire=True), call.deadline)
+
     def _connect(self, call, budget):
         if self.transport is not None:
             return
         # Actual lease + NP1 + G0 have already been checked before this factory.
         self._endpoint(budget)
         self.transport = self.factory(self.b, self._time)
+        self._gate(call)
+        self._bind_transport_call(call)
         peer_uid = self.transport.open("unix:path=" + self.b.bus.path, call.deadline)
         need(type(peer_uid) is int and peer_uid == self.b.uid,
              "bus_peer_uid_mismatch")

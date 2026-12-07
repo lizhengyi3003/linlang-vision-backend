@@ -405,21 +405,67 @@ class AdapterWithFakeLibraryTests(unittest.TestCase):
     def setUp(self):
         self.module=types.ModuleType('dbus_fast')
         self.aio=types.ModuleType('dbus_fast.aio')
-        self.kind=types.SimpleNamespace(METHOD_RETURN=2,SIGNAL=4)
+        self.kind=types.SimpleNamespace(METHOD_RETURN=2,ERROR=3,SIGNAL=4)
         outer=self
         class FakeMessage:
-            def __init__(self,**values):self.__dict__.update(values)
+            def __init__(self,**values):
+                self.__dict__.update(values)
+                hook=getattr(outer,'prepare_hook',None)
+                if hook and values.get('member')=='RestartUnit':hook()
         class FakeBus:
             def __init__(self,**values):
                 self.values=values;self.serial=0;self._disconnected=False
                 self._sock=types.SimpleNamespace(getsockopt=lambda *args:struct.pack('3i',1,os.geteuid(),os.getegid()))
+                self.unique_name=':1.900';self.pending={};self.delivered=[];self.control_calls=[];self.last_reply=None
                 outer.bus=self
             def add_message_handler(self,callback):self.handler=callback
-            async def connect(self):return self
-            def next_serial(self):self.serial+=1;return self.serial
+            def deliver(self,reply):
+                self.delivered.append((reply.reply_serial,reply.sender,len(reply.unix_fds)))
+                self.handler(reply)  # Same order as pinned library: user callback, then serial routing.
+                future=self.pending.pop(reply.reply_serial,None)
+                if future is not None and not future.done():future.set_result(reply)
+            async def connect(self):
+                serial=self.next_serial()
+                self.deliver(FakeMessage(reply_serial=serial,sender=m.BROKER,signature='s',body=[self.unique_name],
+                                         unix_fds=[],message_type=2,destination=self.unique_name))
+                return self
+            def next_serial(self):
+                self.serial+=1
+                hook=getattr(outer,'serial_hook',None)
+                if hook:hook()
+                return self.serial
             async def call(self,msg):
                 self.last=msg
-                return FakeMessage(reply_serial=msg.serial,sender=msg.destination,signature='',body=[],unix_fds=[],message_type=2)
+                future=asyncio.get_running_loop().create_future();self.pending[msg.serial]=future
+                body=[];signature=''
+                if msg.member=='GetNameOwner':signature='s';body=[getattr(outer,'manager_owner',':1.7')]
+                if msg.member=='GetConnectionUnixUser':signature='u';body=[os.geteuid()]
+                if msg.member=='RestartUnit':signature='o';body=[m.JOB_PREFIX+'42']
+                reply=FakeMessage(reply_serial=msg.serial,sender=msg.destination,signature=signature,body=body,
+                                  unix_fds=[],message_type=2,destination=self.unique_name)
+                if msg.member in {'RestartUnit','Reload'}:
+                    self.control_calls.append((msg.member,msg.serial,id(asyncio.current_task())))
+                    mode=getattr(outer,'reply_fault',None)
+                    if mode:
+                        bad=dict(reply.__dict__)
+                        if mode=='wrong_serial':bad['reply_serial']=msg.serial+999
+                        if mode=='wrong_sender':bad['sender']=':9.99'
+                        if mode=='fd':bad['unix_fds']=[99]
+                        if mode=='wrong_signature':bad.update(signature='s',body=['wrong'])
+                        if mode=='error':bad['message_type']=3
+                        self.deliver(FakeMessage(**bad))
+                    self.deliver(reply)
+                    # Real-shaped manager signals let the old implementation complete;
+                    # wrong-frame tests therefore cannot pass through an unrelated gate.
+                    if msg.member=='RestartUnit':
+                        for member,sig,values in [('JobNew','uos',[42,m.JOB_PREFIX+'42',m.UNIT]),
+                                                  ('JobRemoved','uoss',[42,m.JOB_PREFIX+'42',m.UNIT,'done'])]:
+                            self.handler(FakeMessage(message_type=4,sender=msg.destination,path=m.MANAGER,
+                                                     interface=m.SERVICE+'.Manager',member=member,signature=sig,
+                                                     body=values,unix_fds=[]))
+                    self.last_reply=reply
+                else:self.deliver(reply)
+                return await future
             def disconnect(self):self._disconnected=True
             async def wait_for_disconnect(self):return None
         self.module.Message=FakeMessage;self.module.MessageType=self.kind;self.aio.MessageBus=FakeBus
@@ -462,6 +508,149 @@ class AdapterWithFakeLibraryTests(unittest.TestCase):
         async def never():ran.append(True)
         with self.assertRaises(m.Hold):self.t._wait(never(),time.monotonic()-1)
         self.assertEqual(ran,[])
+
+
+class PreparationBoundaryRepairTests(unittest.TestCase):
+    def test_factory_cancel_or_revocation_is_zero_open_and_rpc(self):
+        for change in ('cancel','revoke'):
+            with self.subTest(change=change):
+                r=Rig()
+                try:
+                    def factory(bindings,clock):
+                        r.factory_calls+=1
+                        if change=='cancel':r.cancel=True
+                        else:r.domain.revoked=True
+                        return r.wire
+                    r.provider.factory=factory
+                    with self.assertRaises(m.Hold):r.arm()
+                    self.assertEqual(r.factory_calls,1)
+                    self.assertEqual(r.wire.calls,[], 'no open or RPC after completed preparation lost authority')
+                    with self.assertRaises(m.Hold):r.arm()
+                    self.assertEqual(r.factory_calls,1)
+                finally:r.close()
+
+    def test_serial_preparation_cancel_or_revocation_is_zero_control_exchange(self):
+        for change in ('cancel','revoke'):
+            with self.subTest(change=change):
+                r=Rig()
+                try:
+                    r.arm();r.durable();original=r.wire.next_serial;prepared=[]
+                    def serial(deadline):
+                        value=original(deadline);prepared.append(value)
+                        if change=='cancel':r.cancel=True
+                        else:r.domain.revoked=True
+                        return value
+                    r.wire.next_serial=serial
+                    with self.assertRaises(m.Hold):r.send()
+                    self.assertEqual(len(prepared),1)
+                    self.assertFalse(any(x[0] in {'Reload','RestartUnit'} for x in r.wire.calls))
+                    self.assertIn('"phase":',r.s.catalog.read_text())
+                    self.assertTrue('"phase":"intent"' in r.s.catalog.read_text()
+                                    or '"phase":"uncertain"' in r.s.catalog.read_text())
+                    with self.assertRaises(m.Hold):r.send()
+                    self.assertEqual(len(prepared),1)
+                finally:r.close()
+
+
+class ReplyCallbackRepairTests(unittest.TestCase):
+    """Route every reply through actual _message, then pinned-library-style lookup."""
+    def setUp(self):
+        AdapterWithFakeLibraryTests.setUp(self)
+        self.t.close()
+        self.r=Rig();self.addCleanup(self.r.close)
+        self.manager_owner=self.r.b.manager_owner
+        def factory(bindings,clock):
+            self.r.factory_calls+=1
+            self.t=m.FastTransport(bindings,clock)
+            return self.t
+        self.r.provider.factory=factory
+
+    def test_legitimate_hello_broker_identity_and_subscription_acks(self):
+        self.r.arm()
+        self.assertTrue(self.r.armed.monitoring_ready)
+        self.assertIsNone(self.t.error)
+        self.assertEqual(self.bus.delivered[0][1],m.BROKER)
+        self.assertEqual(len(self.bus.delivered),6)  # Hello, owner/uid, two AddMatch, Subscribe.
+
+    def test_wrong_serial_then_correct_same_pending_call_is_permanent_hold(self):
+        r=self.r;r.arm();r.durable();self.reply_fault='wrong_serial';correlation=None
+        try:r.send();correlation=r.complete()
+        except m.Hold:pass
+        self.assertEqual(len(self.bus.control_calls),1)
+        original_serial=self.bus.control_calls[0][1]
+        self.assertEqual([x[0] for x in self.bus.delivered[-2:]],[original_serial+999,original_serial])
+        self.assertIsNotNone(self.t.error, 'actual low-level callback must retain the anomalous frame')
+        self.assertIsNone(correlation)
+        self.assertEqual(r.provider.records,())
+        self.assertTrue('"phase":"intent"' in r.s.catalog.read_text()
+                        or '"phase":"uncertain"' in r.s.catalog.read_text())
+        with self.assertRaises(m.Hold):r.send()
+        self.assertEqual(len(self.bus.control_calls),1)
+
+    def test_wrong_sender_fd_signature_and_error_frames_latch_in_actual_callback(self):
+        # Separate test-local sessions, never a real library/bus qualification group.
+        for fault in ('wrong_sender','fd','wrong_signature','error'):
+            with self.subTest(fault=fault):
+                r=Rig()
+                try:
+                    def factory(bindings,clock):
+                        self.t=m.FastTransport(bindings,clock)
+                        return self.t
+                    r.provider.factory=factory;r.arm();r.durable();self.reply_fault=fault
+                    with self.assertRaises(m.Hold):r.send()
+                    self.assertIsNotNone(self.t.error)
+                    self.assertEqual(len(self.bus.control_calls),1)
+                    self.assertGreaterEqual(len(self.bus.delivered),8)
+                    with self.assertRaises(m.Hold):r.send()
+                    self.assertEqual(len(self.bus.control_calls),1)
+                finally:r.close();self.reply_fault=None
+
+    def test_completed_serial_duplicate_through_callback_blocks_completion_and_next_send(self):
+        r=self.r;r.arm();r.durable();r.send()
+        response=self.bus.last_reply
+        async def deliver_duplicate():self.bus.deliver(response)
+        try:self.t._wait(deliver_duplicate(),r.call_value.deadline)
+        except m.Hold:pass
+        self.assertIsNotNone(self.t.error)
+        with self.assertRaises(m.Hold):r.complete()
+        self.assertEqual(r.provider.records,())
+        with self.assertRaises(m.Hold):r.send()
+        self.assertEqual(len(self.bus.control_calls),1)
+
+    def test_scheduled_message_preparation_revocation_is_zero_actual_call(self):
+        for change in ('cancel','revoke'):
+            with self.subTest(change=change):
+                r=Rig()
+                try:
+                    def factory(bindings,clock):
+                        self.t=m.FastTransport(bindings,clock)
+                        return self.t
+                    r.provider.factory=factory;r.arm();r.durable()
+                    def change_authority():
+                        if change=='cancel':r.cancel=True
+                        else:r.domain.revoked=True
+                    self.prepare_hook=change_authority
+                    with self.assertRaises(m.Hold):r.send()
+                    self.assertEqual(self.bus.control_calls,[])
+                    with self.assertRaises(m.Hold):r.send()
+                finally:r.close();self.prepare_hook=None
+
+    def test_reply_profile_history_budget_is_finite_without_eviction(self):
+        r=self.r;r.arm()
+        while len(self.t._profiles)<m.MAX_REPLY_PROFILES:
+            serial=self.t.next_serial(r.call_value.deadline)
+            reply=self.t.exchange(m.BROKER,m.BROKER_PATH,m.BROKER,'GetConnectionUnixUser','s',
+                                  (r.b.manager_owner,),serial,r.call_value.deadline)
+            self.assertEqual(reply.signature,'u')
+        self.assertEqual(len(self.t._received),m.MAX_REPLY_PROFILES)
+        delivered=len(self.bus.delivered)
+        serial=self.t.next_serial(r.call_value.deadline)
+        with self.assertRaises(m.Hold):
+            self.t.exchange(m.BROKER,m.BROKER_PATH,m.BROKER,'GetConnectionUnixUser','s',
+                            (r.b.manager_owner,),serial,r.call_value.deadline)
+        self.assertEqual(len(self.bus.delivered),delivered)
+        self.assertEqual(len(self.t._profiles),m.MAX_REPLY_PROFILES)
+        self.assertIsNotNone(self.t.error)
 
 
 if __name__=='__main__':unittest.main()

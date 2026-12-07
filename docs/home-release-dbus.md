@@ -48,6 +48,20 @@ introspection、任意 unit/方法/endpoint 或 FD passing。一个实例只有�
 不在断线后重连。默认适配器的 owned 后台事件循环持续读取，避免在 NP1 fsync
 期间停止监测；调用方本身必须在同一 PID/thread 中串行使用。
 
+factory 返回后、open 前与 serial 准备返回后、exchange 前，均再核同一 Call 的
+预算/取消、实际 lease/NP1 和独立 domain。默认适配器的调度续体、MessageBus/
+Message 构造完成后也重核；受信组合只允许其确切 owned loop 在外层同步等待时
+执行同一只读检查，domain callback 必须支持该受控调用方式，不能并发改 store。
+这不保证 callback 内部可硬抢占或原生 CAS；检查后到真正发送间仍是合作边界。
+
+底层 `_message` 在库的 serial 路由前检查所有 METHOD_RETURN/ERROR：每 session
+最多64份固定 sender/signature/member 预期和 received serial，不淘汰旧serial来
+重新接收重复回复，不保存raw帧或属性。精确5.2.0 fresh bus 的内部 Hello serial1
+必须来自 Broker、返回本连接 unique name；正常 identity/ACK/job 回复必须匹配
+pending预期、目的连接、类型、signature、0FD及body形状。错误/未知/已完成serial、
+wrong sender/FD或ERROR锁存HOLD；合法帧仍交原库路由。随后正确帧不清除异常证据，
+不能因此返回 Correlation 或跨到下一控制操作。该profile不认证管理域排他能力。
+
 输入事件队列64、解码消息上限64KiB、有限深度与字段类型，0FD；默认库可能已在
 回调前分配消息内存，**这些不是库解码前的硬内存安全限制**。严格部署还需独立
 批准的 broker 资源限制。超限、断连或错误消息锁存 HOLD。
