@@ -15,14 +15,44 @@ APP_DATA_DIR="$(mktemp -d)" VISION_DEVICE=cpu python -m unittest discover -s tes
 node --test runtime/dsh/*.test.mjs
 ```
 
-HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.12 venv 为准。依赖清单见 `requirements-vm.lock` 和 `runtime/dsh/package-lock.json`。全新环境单独创建 venv、安装与现场 GPU 运行时兼容的锁定依赖、在 `runtime/dsh` 运行 `npm ci`，按 `scripts/fetch_models.py --help` 取得清单内的模型，再从 `.env.example` 创建本地配置。首次初始化可执行 `python -m backend.cli migrate`。已有生产实例由部署方维护，GitHub 发布复用其依赖、配置和数据。
+HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.12 venv 为准。依赖清单见 `requirements-vm.lock` 和 `runtime/dsh/package-lock.json`。全新环境单独创建 venv、安装与现场 GPU 运行时兼容的锁定依赖、在 `runtime/dsh` 运行 `npm ci`，按 `scripts/fetch_models.py --help` 取得清单内的模型，再从 `.env.example` 创建本地配置。仅在新建隔离数据目录、确认目标配置后，才可执行 `python -m backend.cli migrate` 初始化至该源码的迁移 head。现有生产实例由部署方维护，不能把本地初始化命令当作生产升级授权。`scripts/run.sh` 会先执行迁移；不得为了预检导入或运行候选配置、Alembic 或该脚本，以免隐式修改生产数据库。
 
 ## GitHub 与 HOME
 
-- PR 在 GitHub 托管 Ubuntu 上执行检查。受信任的 `main` push 或对 `main` 的手动触发在检查通过后打包该提交的后端源码，再使用 `self-hosted, linux, x64, class-home` 运行部署。手动重试当前 `main` 可使用 Actions 的 Run workflow。部署步骤会跳过已被更新的 `main` 提交。
-- HOME runner `class-home-linlang-backend` 使用与 `linlang-vision.service` 相同的 Linux 用户，主动连接 GitHub。应将这个仓库的写入权限限于可在 HOME 执行代码的可信维护者，并保护 `main` 工作流。制品按 SHA 命名并保留 14 天，从同一次 run 下载并验证 SHA-256 及归档中记录的 Git SHA。
-- Runner 注册由部署方操作。部署方校验官方 runner 安装包完整性，解包到 `$HOME/.local/share/linlang-backend-runner`，在 HOME 上以服务用户执行 `bash scripts/register_runner.sh`，从标准输入传入该后端仓库的一次性注册 token。凭据不经过命令行参数。脚本注册 runner 并启用其独立的 user unit `linlang-github-runner.service`。
-- 部署将制品解包到 `$HOME/linlang-releases/<SHA>`，并链接到 `$HOME/linlang-vision` 内的 `.venv`、`.tools`、`models`、`.app-data`、`.env` 和 `runtime/dsh/node_modules`。现有 `10-cloudflare.conf` 继续提供生产配置。`20-release.conf` 切换原有的单一 user unit，并向应用提供本次 SHA。发布前确认旧版本 API 和双模型就绪。
-- 自动发布限于共享 SQLite 和现有依赖可供新旧版本共用的代码更新。脚本比较已有部署源码的依赖文件和迁移版本文件，并只读核对现有 SQLite revision 等于候选 Alembic head。新的依赖或数据库迁移需要部署方单独准备和验证恢复方案。
-- 只有当 loopback 健康端点在 120 秒内返回预期 release SHA，且 API、人脸和物体模型均为 `ready` 时，部署才成功。失败时恢复原 `current` 和 `20-release.conf`（首次发布则移除新增项），重启并复核原服务。此次 Actions 仍会报告失败。脚本回滚服务和源码版本，SQLite 及图片数据继续使用共享目录。
-- 进程被强制杀死或主机断电时，自动回滚可能中断。若复核失败，部署方检查 `current`、`20-release.conf` 和 user unit 状态，恢复前者两项后 daemon-reload、重启并复核本机健康。公网端到端验收由部署方实测。
+当前 main 的 `.github/workflows/backend.yml` 使用 GitHub-hosted Ubuntu 的 **check → pack**。PR 执行 CPU 测试与 DSH mock 测试；`pack` 只在固定自有仓库、`refs/heads/main` 的 push 或手动事件且 `check` 成功后执行。它从精确源码 SHA 的 Git 对象生成归档，上传 `backend-<完整 SHA>-<run_id>-<run_attempt>`，保留 14 天且不覆盖既有制品。PR 的 `pack` 跳过是预期行为；绿色 PR 检查不代表真实 main 制品已产生。
+
+制品 ZIP 根层严格只有以下三个普通文件，旧 `backend-<SHA>` 两成员制品不兼容：
+
+| 文件 | 用途 |
+| --- | --- |
+| `backend.tar` | 未压缩 Git PAX 源码归档，global comment 绑定完整源码 SHA |
+| `backend.tar.sha256` | 归档字节的严格 SHA-256 校验行 |
+| `release.json` | schema 1；绑定仓库、workflow、源码 SHA、run、attempt 与 tar 摘要 |
+
+受信消费者须在制品之外固定已审 workflow blob，并从精确 attempt API 核实 `check`、`pack` 均在同一完整 attempt 成功；缺失或不合法的 `job.run_attempt` 必须拒绝。ZIP 字节摘要同时匹配受信 selection 与 GitHub artifact API 的 digest，manifest、tar checksum、PAX 和逐文件 Git blob 是不同层的一致性检查，不能仅靠同包内的自报值证明来源。完整协议见 [源码制品协议](docs/release-artifact-protocol.md)。
+
+**后端自动部署目前暂停，仓库 runner 已退出。** 当前 workflow 没有 self-hosted 部署 job，`check`、`pack` 成功也不会更新 HOME。不要按旧说明重注册 runner、手动重试旧部署 job 或直接执行部署脚本来恢复自动发布。
+
+[纯核验库](docs/release-verifier.md) 与 [C1 I/O helper](docs/home-release-runtime.md) 已合入源码；这不表示它们已安装 HOME、已接入运行服务或已恢复自动部署。核验库与 helper 属于受信控制侧，须由应用候选之外批准的控制源码单独 pin 和安装，不能混入应用 tar 后自行更新信任根。应用归档按候选 Git tree 的白名单取完整集合；35 个应用文件只是当前基线快照，不是永久协议数量。
+
+已有一次 B 真实制品的本机只读核验使用未改核验核心和固定 C1 reader，`emit_candidate=None`；这只证明该次读取与制品验证，不是 HOME/POSIX sink 落盘、运行安装或业务验收。真实 HOME transport/凭据保管、受信 no-migrate launcher/schema、一致性备份及恢复、安装、timer 和激活流程仍有后续独立闸门。源码、hosted CI 与本机读验记录均不能替代当日现场在服 SHA、数据库版本或依赖核实。
+
+`scripts/register_runner.sh` 和 `scripts/deploy_home.py` 仍保留为既有实现，存在这些文件不代表它们当前处于发布链中。未来接线由唯一部署负责人负责，不能自行新增第二个 system unit、恢复旧 runner 或绕过兼容守卫。
+
+既有部署边界须继续保留：
+
+- 持久配置、SQLite/WAL、参考图片、模型、GPU venv、Node/DSH runtime、加密密钥与 SSH 凭据留在批准的持久目录，不入 Git 或源码制品。不要把个人 SSH 地址、口令或本机凭据文件路径写入公开文档。
+- 复用原来的单一 `linlang-vision.service` user unit、互斥锁、`current` 与 `20-release.conf` 切换约定；新的传输或源码核验本身不授予重启、迁移或部署权限。
+- 新旧源码须与现场依赖、迁移集和真实 SQLite revision 兼容。不得执行候选 `settings`、Alembic 或带隐式迁移的启动脚本来充当受信预检。依赖变化或新迁移必须先有独立准备与恢复方案。
+- 既有激活约定要求在 120 秒内从 loopback 健康端点核对精确 release SHA，且 API、人脸和物体模型均为 `ready`；公网验收另做。此项是后续集成需保留的验收契约，不表示新链路已实测。
+- 源码或服务切换失败后的回退，不等于 SQLite、图片或分类数据回滚。强杀、断电及回退失败时由唯一部署负责人核对实际归属和恢复步骤，不能盲目重放。
+
+main 提交、成功制品、已应用迁移与当前在服源码是不同状态。生产版本只以部署负责人核验的 release 标记与回执为准，不按本仓 main 推定。
+
+## 人员分类源码与迁移边界
+
+人员分类 API、四类受管字典、可重复的外部参考号和自动系统编号已进入源码；接口与权限合同见 [人员分类合同 v1.0](docs/personnel-classification.md)。档案仍以内部 ID 定位，外部参考号不是唯一键；岗位与分类不会授予账号权限。
+
+`0004_personnel_classification` 仅新增分类附表，保留原档案、图片、模板和历史引用。它在源码或制品中存在，**不表示 HOME 已升级或允许升级**；当前兼容守卫须继续拒绝未经批准的新迁移。真实升级需要部署负责人在独立窗口核对当前数据库版本、完成一致性备份、确认新旧源码启动及恢复策略，再执行并验收。
+
+降回 `0003` 会删除分类与外部参考号元数据，不能称为无损数据回滚；代码回退也不会自动恢复或撤销这些数据。前端 UI、后端 API、真实 schema 与公网端点必须分别验收，本 README 不声明 V1.1 全部功能或真实模型端到端完成。
