@@ -22,6 +22,26 @@ TREE_SHA = "b" * 40
 WORKFLOW_BLOB = "c" * 40
 NOW = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
 
+# Approved application-source paths observed at main 0dd887a. Contents and all
+# API identities below remain synthetic; no candidate module is imported.
+CLASSIFICATION_SOURCE_PATHS = (
+    "alembic.ini",
+    "backend/__init__.py", "backend/accounts.py", "backend/agent.py", "backend/archive.py",
+    "backend/cli.py", "backend/db.py", "backend/dsh.py", "backend/gateway.py", "backend/main.py",
+    "backend/monitor.py", "backend/objects.py", "backend/personnel.py", "backend/runtime.py",
+    "backend/security.py", "backend/settings.py", "backend/vision.py",
+    "migrations/env.py", "migrations/script.py.mako",
+    "migrations/versions/0001_initial.py", "migrations/versions/0002_recognition_modes.py",
+    "migrations/versions/0003_agent_connections.py", "migrations/versions/0004_personnel_classification.py",
+    "requirements-gpu.txt", "requirements-vm.lock", "requirements.txt",
+    "runtime/dsh/bridge.mjs", "runtime/dsh/package-lock.json", "runtime/dsh/package.json",
+    "runtime/dsh/provider.mjs", "runtime/dsh/tools.mjs",
+    "scripts/fetch_models.py", "scripts/models.json", "scripts/run.sh", "scripts/smoke.py",
+)
+CLASSIFICATION_ADDITIONS = (
+    "backend/personnel.py", "migrations/versions/0004_personnel_classification.py",
+)
+
 
 class Evidence:
     def __init__(self):
@@ -116,6 +136,25 @@ class Evidence:
                                  emit_candidate=sink, **kwargs)
 
 
+def classification_evidence():
+    evidence = Evidence()
+    evidence.files = {
+        path: (b"# inert fixture: " + path.encode("ascii") + b"\n"
+               + (b"raise RuntimeError('candidate source must not execute')\n" if path.endswith(".py") else b""))
+        for path in CLASSIFICATION_SOURCE_PATHS
+    }
+    entries = [{"path": path, "type": "blob", "mode": "100644", "sha": vr.blob_id(data)}
+               for path, data in evidence.files.items()]
+    entries.append({"path": vr.WORKFLOW_PATH, "type": "blob", "mode": "100644", "sha": WORKFLOW_BLOB})
+    for path in ("README.md", ".env.example", "docs/personnel-classification.md",
+                 "tests/test_personnel.py", "scripts/verify_release.py"):
+        entries.append({"path": path, "type": "blob", "mode": "100644",
+                        "sha": vr.blob_id(b"excluded repository file: " + path.encode("ascii"))})
+    evidence.api[f"/git/trees/{TREE_SHA}?recursive=1"]["tree"] = entries
+    evidence.rebuild()
+    return evidence
+
+
 class ReleaseVerificationTests(unittest.TestCase):
     def setUp(self):
         self.evidence = Evidence()
@@ -128,6 +167,76 @@ class ReleaseVerificationTests(unittest.TestCase):
         if expected:
             self.assertEqual(str(result.exception), expected)
         return result.exception
+
+    def test_source_refresh_complete_classification_inventory_stays_inert(self):
+        evidence = classification_evidence()
+        self.assertEqual(len(CLASSIFICATION_SOURCE_PATHS), 35)
+        self.assertTrue(all(vr.allowed_file(path) for path in CLASSIFICATION_SOURCE_PATHS))
+        sink = Mock()
+        verified = evidence.verify(sink)
+        self.assertEqual(dict(verified.files), evidence.files)
+        self.assertEqual(len(verified.files), 35)
+        for path in CLASSIFICATION_ADDITIONS:
+            self.assertIn(path, dict(verified.files))
+            self.assertIn(b"raise RuntimeError", dict(verified.files)[path])
+        self.assertNotIn("scripts/verify_release.py", dict(verified.files))
+        self.assertNotIn("tests/test_personnel.py", dict(verified.files))
+        self.assertNotIn(".env.example", dict(verified.files))
+        sink.assert_called_once_with(verified)
+        self.assertEqual(evidence.downloads, [77])
+
+    def test_source_refresh_missing_classification_archive_member_is_rejected(self):
+        for path in CLASSIFICATION_ADDITIONS:
+            with self.subTest(path=path):
+                self.evidence = classification_evidence()
+                self.evidence.files.pop(path)
+                # Re-sign the tar checksum/manifest/ZIP: the independent Git
+                # tree must still require the omitted source member.
+                self.evidence.rebuild()
+                self.reject("archive_file_set")
+
+    def test_source_refresh_classification_blob_mismatches_are_rejected(self):
+        for path in CLASSIFICATION_ADDITIONS:
+            for changed in ("archive", "tree"):
+                with self.subTest(path=path, changed=changed):
+                    self.evidence = classification_evidence()
+                    if changed == "archive":
+                        self.evidence.files[path] += b"# bytes differ from the selected tree\n"
+                        self.evidence.rebuild()
+                    else:
+                        entries = self.evidence.api[f"/git/trees/{TREE_SHA}?recursive=1"]["tree"]
+                        next(entry for entry in entries if entry["path"] == path)["sha"] = "d" * 40
+                    self.reject("source_blob_mismatch")
+
+    def test_source_refresh_missing_job_attempt_is_not_filled_from_manifest(self):
+        for index in (0, 1):
+            with self.subTest(job=("check", "pack")[index]):
+                self.evidence = classification_evidence()
+                jobs = self.evidence.api["/actions/runs/42/attempts/2/jobs?per_page=100"]["jobs"]
+                jobs[index].pop("run_attempt")
+                self.assertEqual(self.evidence.manifest["run_attempt"], 2)
+                self.reject("required_attempt_jobs")
+                self.assertEqual(self.evidence.downloads, [])
+
+    def test_source_refresh_job_attempt_requires_an_actual_integer(self):
+        for index in (0, 1):
+            for value in ("2", 2.0, True, None):
+                with self.subTest(job=("check", "pack")[index], value=value):
+                    self.evidence = classification_evidence()
+                    jobs = self.evidence.api["/actions/runs/42/attempts/2/jobs?per_page=100"]["jobs"]
+                    jobs[index]["run_attempt"] = value
+                    self.reject("required_attempt_jobs")
+                    self.assertEqual(self.evidence.downloads, [])
+
+    def test_source_refresh_old_or_later_job_attempt_is_rejected(self):
+        for index in (0, 1):
+            for value in (1, 3):
+                with self.subTest(job=("check", "pack")[index], value=value):
+                    self.evidence = classification_evidence()
+                    jobs = self.evidence.api["/actions/runs/42/attempts/2/jobs?per_page=100"]["jobs"]
+                    jobs[index]["run_attempt"] = value
+                    self.reject("required_attempt_jobs")
+                    self.assertEqual(self.evidence.downloads, [])
 
     def test_verified_candidate_is_inert_bytes_with_injected_isolated_output(self):
         e = self.evidence

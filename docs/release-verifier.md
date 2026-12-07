@@ -1,6 +1,6 @@
 # 后端制品提升核验器（纯验证阶段）
 
-本模块基于公开 backend main `faf4ab69ff38e8b52b7e52372f1b9205508caa4b` 新增，延续两个公开源码仓方案。它只证明一份固定来源制品在读取时符合策略，不下载真实制品、不激活应用、不恢复自动部署。现有 `backend.yml`、`deploy_home.py`、业务、依赖及数据库均不变，HOME 仍运行部署方已验的旧 release。
+本次 A 将纯核验库分支的 source 基线刷新到公开 backend main `0dd887aed272aedbaa216215898b002ff5bb2b3d`，延续两个公开源码仓方案。核心 `scripts/verify_release.py` 保持原已审提交 `8f54feb0507d779531860b1f9f8762e20715c3f1` 的 Git blob `613e5f0cb918077ea53c0a97d012366a47232470` 不变；本次只补测试与说明。它只证明一份固定来源制品在读取时符合策略，不主动下载真实制品、不激活应用、不恢复自动部署。相对此 main 不修改 workflow、deploy_home.py、业务、依赖、schema 或生产数据库；生产状态与升级仍由部署方另验。
 
 ## 入口与边界
 
@@ -36,7 +36,9 @@ sink 是受信磁盘边界：调用方必须独占一个新建、隔离、空的
 - 只接受 main 的 `push` 或 `workflow_dispatch`；手动事件的 actor 和 triggering_actor 都须在本地白名单。PR、fork、pull_request_target、workflow_run、同 SHA 的非 main run 均拒绝。
 - 必须选择完整 SHA、正整数 run/attempt/artifact ID 与 `sha256:<64hex>` ZIP 摘要。整个 API run、指定 attempt 及最后重查的 run 均 completed/success 且 attempt 未变化。必需 jobs 在该 attempt 的 API下必须恰好是成功的 `check` 和 `pack`，run_id/run_attempt/head_sha 一致；部分重跑缺作业证据拒绝。
 
-GitHub 官方 OpenAPI `job` 包含 `run_attempt` 字段但未将其列为必返字段；此版本在缺失时拒绝，不从artifact自报attempt补齐。真实新协议集成必须确认目标API返回这一证据，不能仅靠本测试夹具认定生产字段可用。
+GitHub 官方 OpenAPI `job` 包含 `run_attempt` 字段但未将其列为必返字段；此版本在缺失、非整数（包括字符串/浮点数/布尔值/null）或跨 attempt 时拒绝，不从 artifact 名称、manifest、其它 job 或 latest 列表补齐。两个 job 都必须独立提供有效证据，失败发生在调用 artifact 字节读取器之前。
+
+已存 2026-12-06 的真实 GET 证据：API version `2026-03-10`，run `47652428905` 的 run、`attempts/1`、`attempts/1/jobs` 均 HTTP200，job `146091280429` 当次含整数 `run_attempt=1`。官方 OpenAPI 固定提交 `b92256ce46b5b43d8b43e016c9a8158167a23b0a` 的 `job.required` 未列此字段。这只能证明该次响应实际可用，不能保证字段未来必返，也不是新 check+pack、真实重跑或完整下载验收；字段不再提供时应停止提升，不能降低拒绝原则。
 
 ## 新制品协议：当前旧制品明确不兼容
 
@@ -79,20 +81,32 @@ API JSON 最大 4 MiB；ZIP/tar 最大 16 MiB，单源码文件最大 2 MiB，�
 
 白名单中的 `run.sh`/迁移只是待验证源码字节，不被执行或导入。Git blob匹配不能检测源码中的业务漏洞或凭据，main合入审核和制品无运行数据/密钥的检查仍是上游责任。
 
+### 分类 source 基线兼容
+
+固定 main `0dd887a` 的 approved 应用源码路径集合有35文件，包含 `backend/personnel.py` 及 `migrations/versions/0004_personnel_classification.py`；两者已匹配原白名单，无须扩白名单或修改核心。35是该固定 tree 的观察值，不是永久协议数量。归档必须包含候选 tree 的完整允许集合；只要这两个文件在该 tree 中，缺任一个或 blob 字节不符均应拒绝，即使 tar checksum、manifest 和 ZIP digest 自洽。
+
+A 的完整35路径夹具使用逐路径合成惰性字节、合成 Git blob/tree 与合成 run/job/ZIP，不读取或导入该 main 的业务实现。Python 候选字节带有执行即失败的内容，仅作为返回字节核对；仓内文档、测试、`.env.example` 和核验器自身不随应用候选输出。这个成功用例不冒充真实 main 制品已经通过新协议。
+
+归档纳入0004只证明源码完整，不等于授权或兼容生产数据库升级。不得导入/执行候选 settings、Alembic 或 run.sh 来预检；run.sh 的隐式 migrate 不能用于承诺升级或旧源码回退。未来 transport/sink、受信 launcher/schema 检查、备份/激活/回退必须另锁另审；受信 HOME helper 也不因加入仓库就自动进入应用归档或获得执行许可。
+
 ## 明确留给下一阶段的工作
 
 1. 新协议的 hosted打包工作流、同attempt真正的制品产出、本地受信workflow pin和完整新协议run验收。没有这些，当前核验器只能通过合成证据，不能恢复持续发布。
 2. 有界 GET传输/凭据轮换及候选sink落盘，实际下载API的字段/压缩字节digest与网络失败行为在隔离集成阶段验证。不会把mock通过冒充真实下载成功。
-3. 五依赖与现生产基线 LF规范化比较；三份迁移及只读实际 SQLite Alembic head比较。此模块仅检查它们属于该SHA，不证明它们与HOME兼容，不import候选settings、不加载Alembic Python、不接触DB。
+3. 五依赖与生产基线 LF规范化比较；候选当前四份迁移与现场已验迁移集、只读实际 SQLite Alembic head 分开比较。此模块仅检查它们属于该SHA，不证明它们与HOME兼容；兼容守卫继续拒绝未经批准的新0004，不import候选settings、不加载Alembic Python、不接触DB。0004降级会丢分类/工号元数据，源码回退不代表数据无损回滚。
 4. 受信本地launcher、同一 `$HOME/linlang-releases/.deploy.lock`、current/20-release.conf/单userunit、120秒精确release+API+face/objectready、失败源码回退和人工暂停/防旧候选重放。均仍由部署方下一阶段集成，不从此结果直接调用现 `deploy_home.py`。
-5. HOME 的旧self-hosted runner继续为零；不安装puller/timer、不注册runner、不改CF/BFM，不将main的 `faf4ab69…` 描述为已上线。自动发布仍暂停。
+5. 保持公开源码仓无生产runner授权的既有边界；不安装puller/timer、不注册runner、不改CF/BFM，不将main的 `0dd887a…` 描述为已上线。本次不做HOME复核，自动发布未因此恢复。
 
 ## 本包验证
 
+本次 A 只定向运行新增 source/attempt 回归：
+
 ```powershell
-python -m unittest discover -s tests -p test_verify_release.py -v
+python -m unittest discover -s tests -p test_verify_release.py -k source_refresh -v
 ```
+
+原纯库完整命令仍是 `python -m unittest discover -s tests -p test_verify_release.py -v`；本次不在本地重复已绿的原24纯库或分类业务测试，更新 PR 后由现有 hosted CI 自动发现完整套件。
 
 新增测试全部使用代码构造的固定 JSON/ZIP/tar/mock与临时输出目录，不读取token/真实账户/样本/SQLite，不启动GPU或服务，不请求GitHub API。成功路径和来源/attempt/摘要/过期/路径类型/大小上限/JSON错误/最终main漂移/输出失败均应覆盖。PR默认既有hosted Python3.12检查会自动发现这些测试，不改workflow。
 
-依据：[GitHub run/attempt API](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)、[attempt job API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)、[artifact API](https://docs.github.com/en/rest/actions/artifacts)、[Python tarfile 提取边界](https://docs.python.org/3.12/library/tarfile.html#extraction-filters)。本模块不用提取过滤器替代业务路径/大小/来源检查，也没有默认真实文件提取。
+依据：[GitHub run/attempt API](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)、[attempt job API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)、[固定官方OpenAPI](https://raw.githubusercontent.com/github/rest-api-description/b92256ce46b5b43d8b43e016c9a8158167a23b0a/descriptions/api.github.com/api.github.com.json)、[artifact API](https://docs.github.com/en/rest/actions/artifacts)、[Python tarfile 提取边界](https://docs.python.org/3.12/library/tarfile.html#extraction-filters)。本模块不用提取过滤器替代业务路径/大小/来源检查，也没有默认真实文件提取。
