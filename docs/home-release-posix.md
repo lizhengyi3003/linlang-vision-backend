@@ -15,7 +15,12 @@
   核 owner、精确 permission/dev/inode。目录不可 group/world writable。
 - `LockPin(parent, name, device, inode, uid, mode)`：预安装、单 link、0600 普通 lock，
   不由本库创建、截断、unlink 或换 inode。`Scope.lock_identity` 为 `device:inode`。
-- `PosixBindings(lock, state, current_parent, dropin_parent)`：state 独立且0700，
+- `AncestorPolicy(owner_uids, sticky_dirs)`：必填的独立受信祖先策略，非候选或环境发现结果。
+  当前支持的owner集合恰为root UID0与当前应用UID（相同时去重），不是任意UID白名单。
+  普通祖先不可group/world writable；根`/`还必须归UID0。
+  必要的共享临时祖先仅接受显式`DirectoryPin`，严格root-owned、mode01777，
+  精确固定path/dev/inode/uid/mode，不递归放行子树，最多两项且必须是真正的leaf前缀。
+- `PosixBindings(lock, state, current_parent, dropin_parent, ancestors)`：state 独立且0700，
   两个 active basename 固定为 `current` 和 `20-release.conf`。普通 drop-in 也是0600。
 - `TransactionBinding(window, boot_epoch, baseline_dropin, candidate_dropin)`：明确窗口引用、
   boot epoch 与独立批准的非secret配置 escrow；两份 bytes 有界并精确匹配 Scope 摘要。
@@ -45,7 +50,17 @@
 
 ## fd和合作锁
 
-目录与lock都已有独立pins；lock使用 `LOCK_EX|LOCK_NB`，Busy不隐式等待/换路径。
+目录与lock都已有独立pins。每次从`/`逐级no-follow打开时，先核根再核每一级的owner/mode
+与准确sticky例外，最后才比对leaf完整pin；不是只核四个leaf。
+系统祖先可以归root，不要求全部改成应用UID。`/tmp`这个名字本身没有特殊放行权，
+只有调用方独立批准的准确root-owned sticky pin才是例外，普通非sticky0777/0770仍拒。
+这种数据策略仍不等于生产批准，也不能从candidate/env自动拼一份白名单。
+
+公开端口及关键temp准备、journal文件写入／slot替换前重走祖先检查。
+观察到任何一层失去信任就锁存HOLD，权限恢复也不重授本实例写权；finally仍可关闭己方Lease。
+检查之间未观测的外部变化不因此具备原子隔离，真实安装仍须可信目录管理及权限边界。
+
+lock使用 `LOCK_EX|LOCK_NB`，Busy不隐式等待/换路径。
 Lease只返回token，不公开fd。每次操作复核路径仍对应批准父目录和lock inode。
 lock路径被换后HOLD，释放时仍在finally关闭自己的原fd，不去解锁一个新路径。
 
@@ -109,6 +124,9 @@ PYTHONPATH=tests PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_home_rele
 ```
 
 Windows skip不是Linux证据；作者WSL版本和当前head hosted Python3.12结果分别记交付回执。
+祖先修复回归仅chmod本轮临时私有夹具，不改真实`/tmp`或宿主目录权限；
+foreign UID/root/current UID组合使用明确标记的合成stat元数据，未chown、提权或运行跨UID攻击。
+正常Linux临时路径的root／私有祖先及显式sticky例外另有正例；不是用合成owner结果证明HOME已批准。
 原测试/依赖/workflow/producer/35应用源码白名单未改；新helpers仍是受信控制侧文件，
 不会随应用tar自动安装，安装位置/pin/权限必须另审。
 
@@ -119,5 +137,6 @@ C4b unit/真实进程/本机health、manual/config/provider、发现/timer、liv
 语义依据：[flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html)、
 [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)、
 [Python3.12 at-fork](https://docs.python.org/3.12/library/os.html#os.register_at_fork)、
-[Python3.12 fd继承](https://docs.python.org/3.12/library/os.html#inheritance-of-file-descriptors)。
+[Python3.12 fd继承](https://docs.python.org/3.12/library/os.html#inheritance-of-file-descriptors)、
+[rename父目录/sticky限制](https://man7.org/linux/man-pages/man2/rename.2.html)。
 这些资料不证明HOME支持本profile或已经批准安装。

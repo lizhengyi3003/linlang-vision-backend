@@ -137,11 +137,34 @@ class LockPin:
 
 
 @dataclass(frozen=True)
+class AncestorPolicy:
+    owner_uids: tuple[int, ...]
+    sticky_dirs: tuple[DirectoryPin, ...]
+
+
+@dataclass(frozen=True)
 class PosixBindings:
     lock: LockPin
     state: DirectoryPin
     current_parent: DirectoryPin
     dropin_parent: DirectoryPin
+    ancestors: AncestorPolicy
+
+
+def _trust_ancestor(policy, path, info):
+    """Supported root/current-UID profile, with only exact approved sticky pins."""
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid in policy.owner_uids,
+         "ancestor_not_trusted")
+    if path == "/":
+        need(info.st_uid == 0 and stat.S_IMODE(info.st_mode) & 0o022 == 0,
+             "ancestor_not_trusted")
+        return
+    sticky = next((pin for pin in policy.sticky_dirs if pin.path == path), None)
+    if sticky is not None:
+        need((info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode))
+             == (sticky.device, sticky.inode, 0, 0o1777), "ancestor_sticky_pin_changed")
+    else:
+        need(stat.S_IMODE(info.st_mode) & 0o022 == 0, "ancestor_not_trusted")
 
 
 @dataclass(frozen=True)
@@ -224,6 +247,23 @@ class PosixPorts:
         need(type(b.lock) is LockPin and type(t.window) is Window
              and _id(t.boot_epoch) and _id(s.installation_id) and _sha(s.control_source_sha, 40),
              "bindings_invalid")
+        policy = b.ancestors
+        need(type(policy) is AncestorPolicy and type(policy.owner_uids) is tuple
+             and all(type(uid) is int and uid >= 0 for uid in policy.owner_uids)
+             and len(policy.owner_uids) == len(set(policy.owner_uids))
+             and set(policy.owner_uids) == {0, os.geteuid()}
+             and type(policy.sticky_dirs) is tuple and len(policy.sticky_dirs) <= 2,
+             "ancestor_policy_required")
+        sticky_paths = set()
+        for pin in policy.sticky_dirs:
+            need(type(pin) is DirectoryPin and _path(pin.path)
+                 and all(type(n) is int and n >= 0 for n in (pin.device, pin.inode, pin.uid, pin.mode))
+                 and pin.inode > 0 and pin.uid == 0 and pin.mode == 0o1777
+                 and pin.path not in sticky_paths
+                 and any(type(parent) is DirectoryPin and type(parent.path) is str
+                         and parent.path.startswith(pin.path + "/") for parent in self._pins().values()),
+                 "ancestor_sticky_policy_invalid")
+            sticky_paths.add(pin.path)
         for pin in self._pins().values():
             need(type(pin) is DirectoryPin and _path(pin.path)
                  and all(type(n) is int and n >= 0 for n in (pin.device, pin.inode, pin.uid, pin.mode))
@@ -286,10 +326,14 @@ class PosixPorts:
     def _open_directory(self, pin):
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
+            path = ""
+            _trust_ancestor(self.bindings.ancestors, "/", os.fstat(fd))
             for part in pin.path.split("/")[1:]:
                 next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
                 os.close(fd)
                 fd = next_fd
+                path += "/" + part
+                _trust_ancestor(self.bindings.ancestors, path, os.fstat(fd))
             info = os.fstat(fd)
             need(stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode))
                  == (pin.device, pin.inode, pin.uid, pin.mode), "directory_pin_changed")
@@ -543,6 +587,7 @@ class PosixPorts:
             raise Hold("pending_journal_hold") from None
 
     def _write_document(self, doc, call):
+        self._check(self.scope, call)
         self._validate_document(doc)
         data = _json(doc)
         need(len(data) <= MAX_JOURNAL, "journal_too_large")
@@ -555,6 +600,7 @@ class PosixPorts:
             self._write_all(fd, data)
             os.fsync(fd)
             self._budget(call)
+            self._check(self.scope, call)
             self._integrity_before_replace(name)
             os.replace(name, JOURNAL, src_dir_fd=self._dirs["state"], dst_dir_fd=self._dirs["state"])
             replaced = True
@@ -590,6 +636,7 @@ class PosixPorts:
             offset += written
 
     def _prepare(self, action, scope, call):
+        self._check(scope, call)
         resource, restore = INTENTS[action]
         need(len(self._prepared) < MAX_OPERATIONS and not any(p.operation["action"] == action for p in self._prepared),
              "operation_repeated")

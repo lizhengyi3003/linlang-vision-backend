@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -32,7 +33,7 @@ def directory(path):
 
 class Rig:
     def __init__(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="c4a-")
+        self.temp = tempfile.TemporaryDirectory(prefix="c4a-", dir="/tmp")
         self.root = Path(self.temp.name)
         for name in ("control", "state", "release", "unit", "old", "candidate"):
             (self.root / name).mkdir(mode=0o700)
@@ -47,9 +48,14 @@ class Rig:
         self.dropin.chmod(0o600)
         self.lock.touch(mode=0o600)
         info = self.lock.stat()
+        # Explicit fixture policy for the literal system temp root, not an
+        # environment/candidate-driven production policy discovery function.
+        tmp = directory(Path("/tmp"))
+        policy = fs.AncestorPolicy(tuple(sorted({0, os.geteuid()})),
+                                   (tmp,) if tmp.uid == 0 and tmp.mode == 0o1777 else ())
         self.bindings = fs.PosixBindings(
             fs.LockPin(directory(self.lock.parent), self.lock.name, info.st_dev, info.st_ino, info.st_uid, 0o600),
-            directory(self.journal.parent), directory(self.current.parent), directory(self.dropin.parent))
+            directory(self.journal.parent), directory(self.current.parent), directory(self.dropin.parent), policy)
         self.verified, self.approval, scope, window, evidence = scenario()
         loaded = replace(scope.baseline.loaded, working_directory=str(self.current))
         self.manager = replace(scope.baseline,
@@ -835,6 +841,167 @@ class PosixPortsTests(unittest.TestCase):
             r.ports.record(r.scope, r.call("journal.set_current_intent", native), event)
         self.assertEqual(os.readlink(r.current), r.scope.baseline.current.value)
         self.assertEqual(r.document()["phase"], "prepared")
+
+
+    def test_initial_writable_real_ancestor_rejects_before_prepared_journal(self):
+        for mode in (0o777, 0o770):
+            with self.subTest(mode=oct(mode)):
+                r = Rig()
+                self.addCleanup(r.close)
+                leaves = {key: (pin.device, pin.inode, pin.mode)
+                          for key, pin in r.ports._pins().items()}
+                stages = []
+                lease = None
+                other = None
+                r.root.chmod(mode)
+                try:
+                    with self.assertRaises(fs.Hold, msg=stages):
+                        other = r.new_ports()
+                        stages.append("constructed-under-untrusted-ancestor")
+                        lease = other.acquire(r.scope, r.call("acquire"))
+                        stages.append("acquired")
+                        self.assertFalse(other.pending(r.scope, r.call("pending")))
+                        event = tx.JournalEvent(r.txid, "prepared", r.scope.baseline, (), None)
+                        other.record(r.scope, r.call("journal.prepared", r.scope.baseline), event)
+                        stages.append("prepared-journal-written")
+                finally:
+                    r.root.chmod(0o700)
+                    if lease is not None:
+                        other.release(r.scope, r.call("release"), lease)
+                self.assertFalse(r.journal.exists())
+                self.assertEqual(leaves, {key: (pin.device, pin.inode, pin.mode)
+                                         for key, pin in r.ports._pins().items()})
+
+    def test_prepared_ancestor_permission_loss_holds_intent_even_after_repair(self):
+        r = self.rig
+        r.start()
+        r.record("prepared")
+        before = r.journal.read_bytes()
+        names = set(r.current.parent.iterdir())
+        r.root.chmod(0o777)
+        try:
+            with self.assertRaises(fs.Hold):
+                r.intent("current")
+        finally:
+            r.root.chmod(0o700)
+        with self.assertRaises(fs.Hold):
+            r.intent("current")
+        self.assertEqual(r.journal.read_bytes(), before)
+        self.assertEqual(set(r.current.parent.iterdir()), names)
+        self.assertEqual(os.readlink(r.current), r.scope.baseline.current.value)
+        r.ports.release(r.scope, r.call("release"), r.lease)
+        other = r.new_ports()
+        lease = other.acquire(r.scope, r.call("acquire"))
+        self.assertTrue(other.pending(r.scope, r.call("pending")))
+        other.release(r.scope, r.call("release"), lease)
+
+    def test_durable_intent_ancestor_loss_blocks_active_write_permanently(self):
+        r = self.rig
+        r.start()
+        r.record("prepared")
+        r.intent("current")
+        before = r.journal.read_bytes()
+        r.root.chmod(0o770)
+        try:
+            with self.assertRaises(fs.Hold):
+                r.apply("current")
+        finally:
+            r.root.chmod(0o700)
+        with self.assertRaises(fs.Hold):
+            r.apply("current")
+        self.assertEqual(r.journal.read_bytes(), before)
+        self.assertEqual(os.readlink(r.current), r.scope.baseline.current.value)
+        r.ports.release(r.scope, r.call("release"), r.lease)
+
+
+    def test_ancestor_policy_requires_explicit_supported_owners_and_narrow_pins(self):
+        r = self.rig
+        policy = r.bindings.ancestors
+        foreign = max(policy.owner_uids) + 12345
+        bad = [None, {"owner_uids": policy.owner_uids},
+               replace(policy, owner_uids=(*policy.owner_uids, foreign)),
+               replace(policy, sticky_dirs=(fs.DirectoryPin("/", 1, 2, 0, 0o1777),)),
+               replace(policy, sticky_dirs=(fs.DirectoryPin("/tmp", 1, 2, foreign, 0o1777),)),
+               replace(policy, sticky_dirs=(fs.DirectoryPin("/tmp", 1, 2, 0, 0o777),))]
+        for value in bad:
+            with self.subTest(policy=value), self.assertRaises(fs.Hold):
+                r.new_ports(bindings=replace(r.bindings, ancestors=value))
+        self.assertFalse(r.journal.exists())
+
+    def test_trusted_system_current_uid_and_foreign_uid_metadata_policy(self):
+        # Synthetic metadata only: no chown, privilege switch or other-UID probe.
+        policy = self.rig.bindings.ancestors
+        info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_dev=11, st_ino=12)
+        fs._trust_ancestor(policy, "/", info)
+        fs._trust_ancestor(policy, "/fixture/system", info)
+        app = SimpleNamespace(**{**vars(info), "st_uid": os.geteuid(), "st_mode": stat.S_IFDIR | 0o700})
+        fs._trust_ancestor(policy, "/fixture/private", app)
+        foreign = SimpleNamespace(**{**vars(info), "st_uid": max(policy.owner_uids) + 12345})
+        with self.assertRaises(fs.Hold):
+            fs._trust_ancestor(policy, "/fixture/foreign-owner", foreign)
+        for mode in (0o777, 0o770, 0o707):
+            writable = SimpleNamespace(**{**vars(info), "st_mode": stat.S_IFDIR | mode})
+            with self.subTest(mode=oct(mode)), self.assertRaises(fs.Hold):
+                fs._trust_ancestor(policy, "/fixture/unapproved-writable", writable)
+
+    def test_sticky_exception_is_exact_root_owned_pinned_and_not_recursive(self):
+        pin = fs.DirectoryPin("/fixture/approved-temp", 11, 12, 0, 0o1777)
+        policy = fs.AncestorPolicy(self.rig.bindings.ancestors.owner_uids, (pin,))
+        good = SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0, st_dev=11, st_ino=12)
+        fs._trust_ancestor(policy, pin.path, good)
+        for path, info in [(pin.path + "/child", good), ("/", good),
+                           (pin.path, SimpleNamespace(**{**vars(good), "st_ino": 13})),
+                           (pin.path, SimpleNamespace(**{**vars(good), "st_dev": 13})),
+                           (pin.path, SimpleNamespace(**{**vars(good), "st_mode": stat.S_IFDIR | 0o777})),
+                           (pin.path, SimpleNamespace(**{**vars(good), "st_uid": max(policy.owner_uids) + 12345}))]:
+            with self.subTest(path=path, info=vars(info)), self.assertRaises(fs.Hold):
+                fs._trust_ancestor(policy, path, info)
+        with self.assertRaises(fs.Hold):
+            fs._trust_ancestor(replace(policy, sticky_dirs=()), pin.path, good)
+
+    def test_actual_system_and_private_ancestors_with_explicit_tmp_policy(self):
+        r = self.rig
+        self.assertEqual(set(r.bindings.ancestors.owner_uids), {0, os.geteuid()})
+        tmp = Path("/tmp").stat()
+        if tmp.st_uid == 0 and stat.S_IMODE(tmp.st_mode) == 0o1777:
+            self.assertEqual([p.path for p in r.bindings.ancestors.sticky_dirs], ["/tmp"])
+            without = replace(r.bindings.ancestors, sticky_dirs=())
+            with self.assertRaises(fs.Hold):
+                r.new_ports(bindings=replace(r.bindings, ancestors=without))
+        r.start()
+        r.record("prepared")
+        r.intent("current")
+        r.apply("current")
+        r.intent("current", restore=True)
+        r.apply("current", restore=True)
+        r.record("rolled_back")
+        self.assertEqual(os.readlink(r.current), r.scope.baseline.current.value)
+
+    def test_ancestor_loss_during_journal_fsync_prevents_slot_publication(self):
+        r = self.rig
+        r.start()
+        r.record("prepared")
+        before = r.journal.read_bytes()
+        original = os.fsync
+        changed = []
+
+        def sync(fd):
+            original(fd)
+            if stat.S_ISREG(os.fstat(fd).st_mode) and not changed:
+                changed.append(True)
+                r.root.chmod(0o777)
+
+        try:
+            with patch.object(fs.os, "fsync", side_effect=sync), self.assertRaises(fs.Hold):
+                r.intent("current")
+        finally:
+            r.root.chmod(0o700)
+        self.assertEqual(changed, [True])
+        self.assertEqual(r.journal.read_bytes(), before)
+        self.assertEqual(os.readlink(r.current), r.scope.baseline.current.value)
+        with self.assertRaises(fs.Hold):
+            r.intent("current")
+        r.ports.release(r.scope, r.call("release"), r.lease)
 
 
 def as_native(native):
