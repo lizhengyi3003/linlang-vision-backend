@@ -38,22 +38,229 @@ jobs:
           bash -n scripts/run.sh
           python -m unittest discover -s tests -v
           node --test runtime/dsh/*.test.mjs
-      - name: Package tested main revision
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: |
-          mkdir -p "$RUNNER_TEMP/linlang-release"
-          git archive --format=tar "$GITHUB_SHA" -- backend migrations \
-            runtime/dsh/bridge.mjs runtime/dsh/provider.mjs runtime/dsh/tools.mjs \
-            runtime/dsh/package.json runtime/dsh/package-lock.json \
-            scripts/run.sh scripts/fetch_models.py scripts/models.json scripts/smoke.py \
-            alembic.ini requirements.txt requirements-gpu.txt requirements-vm.lock \
-            > "$RUNNER_TEMP/linlang-release/backend.tar"
-          cd "$RUNNER_TEMP/linlang-release"
-          sha256sum backend.tar > backend.tar.sha256
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+  pack:
+    needs: check
+    if: >-
+      github.repository == 'lizhengyi3003/linlang-vision-backend' &&
+      github.repository_id == '1485550380' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.check.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: backend-${{ github.sha }}
-          path: ${{ runner.temp }}/linlang-release/
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Build attempt-bound source artifact
+        id: package
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          SOURCE_REPOSITORY_ID: ${{ github.repository_id }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_EVENT: ${{ github.event_name }}
+          SOURCE_RUN_ID: ${{ github.run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_CHECK_RESULT: ${{ needs.check.result }}
+          SOURCE_WORKFLOW_REF: ${{ github.workflow_ref }}
+          SOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          python -I - <<'PY'
+          # BEGIN RELEASE_PACK_PYTHON
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tarfile
+          import tempfile
+
+          REPOSITORY = "lizhengyi3003/linlang-vision-backend"
+          REPOSITORY_ID = 1485550380
+          WORKFLOW_ID = 442828060
+          WORKFLOW_PATH = ".github/workflows/backend.yml"
+          MAX_JSON = 4 * 1024 * 1024
+          MAX_ARCHIVE = 16 * 1024 * 1024
+          MAX_FILE = 2 * 1024 * 1024
+          MAX_MEMBERS = 512
+          FIXED_FILES = frozenset({
+              "alembic.ini", "requirements.txt", "requirements-gpu.txt", "requirements-vm.lock",
+              "runtime/dsh/bridge.mjs", "runtime/dsh/provider.mjs", "runtime/dsh/tools.mjs",
+              "runtime/dsh/package.json", "runtime/dsh/package-lock.json",
+              "scripts/run.sh", "scripts/fetch_models.py", "scripts/models.json", "scripts/smoke.py",
+              "migrations/env.py", "migrations/script.py.mako",
+          })
+          REQUIRED_FILES = FIXED_FILES | {"backend/__init__.py", "backend/main.py"}
+
+          class PackError(ValueError):
+              pass
+
+          def need(condition, code):
+              if not condition:
+                  raise PackError(code)
+
+          def safe_path(name):
+              need(isinstance(name, str) and 0 < len(name) <= 240, "source_path")
+              for part in name.split("/"):
+                  need(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) is not None
+                       and not part.endswith((".", " ")), "source_path")
+                  need(part.split(".")[0].upper() not in {
+                      "CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                      *(f"LPT{i}" for i in range(1, 10)),
+                  }, "source_path")
+              return name
+
+          def allowed_file(name):
+              return (name in FIXED_FILES or re.fullmatch(r"backend/[A-Za-z0-9_/-]+\.py", name) is not None
+                      or re.fullmatch(r"migrations/versions/[A-Za-z0-9_-]+\.py", name) is not None)
+
+          def git_read(arguments, limit=MAX_JSON, target=None):
+              process = subprocess.Popen(["git", *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              chunks, size = [], 0
+              try:
+                  while chunk := process.stdout.read(min(65536, limit + 1 - size)):
+                      size += len(chunk)
+                      need(size <= limit, "git_output_limit")
+                      if target is None:
+                          chunks.append(chunk)
+                      else:
+                          target.write(chunk)
+                  need(process.wait() == 0, "git_command")
+              finally:
+                  if process.poll() is None:
+                      process.kill()
+                  process.stdout.close()
+                  process.wait()
+              return b"".join(chunks)
+
+          def positive_env(key):
+              value = os.environ.get(key, "")
+              need(re.fullmatch(r"[1-9][0-9]{0,19}", value) is not None, "source_context")
+              return int(value)
+
+          def source_context():
+              sha = os.environ.get("SOURCE_SHA", "")
+              need(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "source_context")
+              need(os.environ.get("SOURCE_REPOSITORY") == REPOSITORY
+                   and positive_env("SOURCE_REPOSITORY_ID") == REPOSITORY_ID, "source_context")
+              need(os.environ.get("SOURCE_REF") == "refs/heads/main"
+                   and os.environ.get("SOURCE_EVENT") in {"push", "workflow_dispatch"}
+                   and os.environ.get("SOURCE_CHECK_RESULT") == "success", "source_context")
+              need(os.environ.get("SOURCE_WORKFLOW_REF") == f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
+                   and os.environ.get("SOURCE_WORKFLOW_SHA") == sha, "source_context")
+              need(git_read(["rev-parse", "HEAD"], 256).decode("ascii").strip() == sha, "checkout_sha")
+              top = Path(git_read(["rev-parse", "--show-toplevel"], 4096).decode("utf-8").strip()).resolve()
+              need(top == Path.cwd().resolve(), "checkout_root")
+              return sha, positive_env("SOURCE_RUN_ID"), positive_env("SOURCE_RUN_ATTEMPT")
+
+          def source_tree(sha):
+              raw = git_read(["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", sha])
+              records = raw.split(b"\0")
+              need(records[-1] == b"" and len(records) - 1 <= 10000, "git_tree_format")
+              expected, folded = {}, set()
+              for record in records[:-1]:
+                  prefix, separator, path = record.partition(b"\t")
+                  words = prefix.split()
+                  need(separator and len(words) == 4, "git_tree_format")
+                  mode, kind, oid, size = words
+                  name = path.decode("utf-8")
+                  if not allowed_file(name):
+                      continue
+                  safe_path(name)
+                  need(kind == b"blob" and mode in {b"100644", b"100755"}
+                       and re.fullmatch(rb"[0-9a-f]{40}", oid) is not None and size.isdigit(), "source_entry")
+                  need(name.casefold() not in folded, "source_duplicate_path")
+                  folded.add(name.casefold())
+                  need(int(size) <= MAX_FILE, "source_file_size")
+                  expected[name] = (oid.decode("ascii"), int(size))
+              need(REQUIRED_FILES <= expected.keys() and any(
+                  name.startswith("migrations/versions/") for name in expected), "missing_source_files")
+              need(len(expected) <= MAX_MEMBERS, "source_file_count")
+              need(sum(size for _, size in expected.values()) <= MAX_ARCHIVE, "source_total_size")
+              return expected
+
+          def verify_tar(payload, sha, expected):
+              need(0 < len(payload) <= MAX_ARCHIVE, "tar_size")
+              parents = set()
+              for name in expected:
+                  parts = name.split("/")
+                  parents.update("/".join(parts[:i]) for i in range(1, len(parts)))
+              seen, files = set(), set()
+              with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+                  need(archive.pax_headers.get("comment") == sha, "archive_revision")
+                  for number, member in enumerate(archive, 1):
+                      need(number <= MAX_MEMBERS * 2, "archive_member_count")
+                      name = safe_path(member.name)
+                      need(name.casefold() not in seen, "archive_duplicate_path")
+                      seen.add(name.casefold())
+                      need(member.mode & 0o7000 == 0 and member.sparse is None
+                           and set(member.pax_headers) <= {"comment", "path", "mtime"}, "archive_member")
+                      if member.isdir():
+                          need(name in parents and member.size == 0, "archive_directory")
+                          continue
+                      need(member.isfile() and name in expected and 0 <= member.size <= MAX_FILE, "archive_member")
+                      with archive.extractfile(member) as stream:
+                          data = stream.read(MAX_FILE + 1)
+                      need(len(data) == member.size == expected[name][1], "source_blob_mismatch")
+                      digest = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+                      need(digest == expected[name][0], "source_blob_mismatch")
+                      files.add(name)
+              need(files == expected.keys(), "archive_file_set")
+
+          def write_new(path, data):
+              with path.open("xb") as stream:
+                  stream.write(data)
+
+          def main():
+              sha, run_id, attempt = source_context()
+              expected = source_tree(sha)
+              temporary = os.environ.get("RUNNER_TEMP", "")
+              output = os.environ.get("GITHUB_OUTPUT", "")
+              need(temporary and output, "output_context")
+              temporary, output = Path(temporary), Path(output)
+              need(temporary.is_absolute() and temporary.is_dir() and not temporary.is_symlink()
+                   and output.is_absolute(), "output_context")
+              directory = Path(tempfile.mkdtemp(prefix="linlang-release-", dir=temporary))
+              need("\n" not in str(directory) and "\r" not in str(directory), "output_context")
+              with (directory / "backend.tar").open("xb") as stream:
+                  git_read(["archive", "--format=tar", sha, "--", *sorted(expected)], MAX_ARCHIVE, stream)
+              payload = (directory / "backend.tar").read_bytes()
+              verify_tar(payload, sha, expected)
+              digest = hashlib.sha256(payload).hexdigest()
+              write_new(directory / "backend.tar.sha256", f"{digest}  backend.tar\n".encode("ascii"))
+              manifest = {
+                  "schema": 1, "repository": REPOSITORY, "repository_id": REPOSITORY_ID,
+                  "workflow_id": WORKFLOW_ID, "workflow_path": WORKFLOW_PATH,
+                  "source_sha": sha, "run_id": run_id, "run_attempt": attempt, "payload_sha256": digest,
+              }
+              write_new(directory / "release.json", (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                                                allow_nan=False) + "\n").encode("utf-8"))
+              need({p.name for p in directory.iterdir()} == {"backend.tar", "backend.tar.sha256", "release.json"},
+                   "artifact_members")
+              with output.open("a", encoding="utf-8", newline="\n") as stream:
+                  stream.write(f"release_dir={directory}\nartifact_name=backend-{sha}-{run_id}-{attempt}\n")
+              print(f"Prepared {len(expected)} source files; no activation performed.")
+
+          try:
+              main()
+          except PackError as error:
+              raise SystemExit("release_pack:" + str(error)) from None
+          except Exception:
+              raise SystemExit("release_pack:failed") from None
+          # END RELEASE_PACK_PYTHON
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.release_dir }}/
           if-no-files-found: error
           retention-days: 14
+          overwrite: false
