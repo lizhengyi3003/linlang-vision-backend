@@ -110,6 +110,51 @@ def _byte_map(items):
     return result
 
 
+def _migration_values(tree):
+    """Accept a small declaration grammar, not partial Python interpretation.
+
+    Apart from an initial docstring and the two canonical Alembic imports,
+    module statements must be one literal declaration per metadata name or
+    undecorated zero-argument upgrade/downgrade definitions. No module calls,
+    control flow, annotations, rebinding or deletion are silently skipped.
+    """
+    fields = {"revision", "down_revision", "branch_labels", "depends_on"}
+    values, functions = {}, set()
+    for index, statement in enumerate(tree.body):
+        if (index == 0 and isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+                and type(statement.value.value) is str):
+            continue
+        if isinstance(statement, ast.Import):
+            _need(len(statement.names) == 1 and statement.names[0].name == "sqlalchemy"
+                  and statement.names[0].asname == "sa", "migration_metadata_invalid")
+            continue
+        if isinstance(statement, ast.ImportFrom):
+            _need(statement.level == 0 and statement.module == "alembic"
+                  and len(statement.names) == 1 and statement.names[0].name == "op"
+                  and statement.names[0].asname is None, "migration_metadata_invalid")
+            continue
+        if isinstance(statement, ast.FunctionDef):
+            arguments = statement.args
+            _need(statement.name in {"upgrade", "downgrade"} and statement.name not in functions
+                  and not statement.decorator_list and statement.returns is None
+                  and not statement.type_params and not arguments.posonlyargs
+                  and not arguments.args and arguments.vararg is None
+                  and not arguments.kwonlyargs and not arguments.kw_defaults
+                  and arguments.kwarg is None and not arguments.defaults,
+                  "migration_metadata_invalid")
+            functions.add(statement.name)
+            continue  # These bodies cannot run during the accepted module declarations.
+        _need(isinstance(statement, ast.Assign) and len(statement.targets) == 1
+              and isinstance(statement.targets[0], ast.Name), "migration_metadata_invalid")
+        name = statement.targets[0].id
+        _need(name in fields and name not in values and isinstance(statement.value, ast.Constant)
+              and type(statement.value.value) in {str, type(None)}, "migration_metadata_invalid")
+        values[name] = statement.value.value
+    _need(values.keys() == fields, "migration_metadata_invalid")
+    return values
+
+
 def _migration_head(files):
     _need(MIGRATION_SUPPORT <= files.keys(), "migration_metadata_invalid")
     revisions = {}
@@ -120,15 +165,7 @@ def _migration_head(files):
               "migration_metadata_invalid")
         try:
             tree = ast.parse(data.decode("utf-8"), mode="exec", feature_version=(3, 12))
-            values = {}
-            for statement in tree.body:
-                if isinstance(statement, ast.Assign):
-                    for target in statement.targets:
-                        if isinstance(target, ast.Name) and target.id in {
-                            "revision", "down_revision", "branch_labels", "depends_on"
-                        }:
-                            _need(target.id not in values, "migration_metadata_invalid")
-                            values[target.id] = ast.literal_eval(statement.value)
+            values = _migration_values(tree)
         except (SyntaxError, UnicodeError, ValueError, TypeError, RecursionError):
             raise PolicyError("migration_metadata_invalid") from None
         revision, parent = values.get("revision"), values.get("down_revision")

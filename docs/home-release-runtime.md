@@ -132,8 +132,14 @@ policy 无 CLI、默认根目录或默认数据库路径，不扫描当前机器
 五依赖精确为 requirements.txt、requirements-gpu.txt、requirements-vm.lock、
 runtime/dsh/package.json、runtime/dsh/package-lock.json。比较原始 bytes，**不做 LF
 归一化**。迁移比较包含全部 versions/*.py 以及 alembic.ini、migrations/env.py 和
-migrations/script.py.mako；只 AST/literal 解析单线 revision/down_revision，拒绝多 head、
-缺父、环、重复/动态 revision 与分支依赖，不 import 文件，不调用 Alembic。
+migrations/script.py.mako；只 AST 解析单线元数据，不 import 文件、不调用 Alembic。
+声明子集要求 revision/down_revision/branch_labels/depends_on 四名各出现一次，且仅接受
+顶层单目标 Name = 字符串或 None 的 Constant 字面量；缺名、链式/解构、AnnAssign、
+AugAssign、删除、条件/循环/异常/match、全局映射写入、调用等不支持形式一律 metadata 拒绝，
+不会默默跳过。其它模块顶层仅允许首个 docstring、规范 from alembic import op / import
+sqlalchemy as sa，以及无参/无注解/无装饰器/无类型参数且不重复的 upgrade/downgrade 普通定义；
+函数体不执行，定义时表达式和其它未知语句拒绝。仅此确定子集参与单线图校验；多 head、
+缺父、环、重复/动态 revision 与分支依赖仍拒绝，绝不声称解释任意 Python 最终模块状态。
 新/删/改迁移或支持文件要求独立迁移窗口；0003 runtime 对含 0004 的完整归档仍拒绝。
 不能以归档完整、fresh fixture 或 source main 已含 0004 推定已准许数据库升级。
 

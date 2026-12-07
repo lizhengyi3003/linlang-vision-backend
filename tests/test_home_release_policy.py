@@ -159,6 +159,96 @@ class PurePolicyTests(unittest.TestCase):
                 self.assertEqual(self.decide(files={**self.files, name: source}).code,
                                  "migration_metadata_invalid")
 
+    def assert_shared_metadata_rejected(self, source):
+        name = "migrations/versions/0003_fixture.py"
+        files = {**self.files, name: source}
+        shared = tuple(sorted((k, v) for k, v in files.items()
+                              if k in policy.MIGRATION_SUPPORT or k.startswith("migrations/versions/")))
+        approved = replace(self.approved, migration_files=shared)
+        runtime = replace(self.runtime, migration_files=shared)
+        self.assertEqual(dict(shared)[name], files[name])
+        self.assertEqual(approved.migration_files, runtime.migration_files)
+        self.assertEqual(runtime.evidence_id, self.schema.evidence_id)
+        self.assertEqual(runtime.observed_at, NOW)
+        self.assertEqual(self.schema.observed_at, NOW)
+        result = self.decide(files=files, approval=approved, runtime=runtime)
+        self.assertEqual(result.code, "migration_metadata_invalid")
+        self.assertFalse(result.compatible)
+        self.assertFalse(result.activation_authorized)
+
+    def test_rebindings_reject_even_with_identical_approved_runtime_and_candidate_bytes(self):
+        original = self.files["migrations/versions/0003_fixture.py"]
+        cases = {
+            "AnnAssign": b"revision: str = '9999'\n",
+            "annotation_only": b"revision: str\n",
+            "AugAssign": b"revision += '_changed'\n",
+            "conditional_parent": b"if True:\n    down_revision = '0001'\n",
+            "conditional_unreachable": b"if False:\n    revision = '9999'\n",
+            "delete_revision": b"del revision\n",
+            "delete_dependency": b"del depends_on\n",
+            "delete_parent": b"del down_revision\n",
+            "delete_branch": b"del branch_labels\n",
+            "loop_binding": b"for revision in ['9999']:\n    pass\n",
+            "with_binding": b"with uncalled_context() as branch_labels:\n    pass\n",
+            "exception_binding": b"try:\n    pass\nexcept Exception as revision:\n    pass\n",
+            "pattern_binding": b"match '9999':\n    case revision:\n        pass\n",
+            "function_binding": b"def revision():\n    pass\n",
+            "class_binding": b"class revision:\n    pass\n",
+            "import_alias": b"import sqlalchemy as revision\n",
+            "from_import_alias": b"from alembic import op as revision\n",
+            "star_import": b"from untrusted_module import *\n",
+            "named_expression": b"(revision := '9999')\n",
+            "globals_update": b"globals()['revision'] = '9999'\n",
+            "locals_update": b"locals().update({'down_revision': '0001'})\n",
+            "module_call": b"upgrade()\n",
+        }
+        for label, suffix in cases.items():
+            with self.subTest(form=label):
+                self.assert_shared_metadata_rejected(original + suffix)
+
+    def test_noncanonical_declarations_reject_with_all_three_byte_sets_equal(self):
+        original = self.files["migrations/versions/0003_fixture.py"]
+        for declaration in ["revision: str = '0003'", "revision = alias = '0003'",
+                            "(revision,) = ('0003',)", "revision = '000' + '3'",
+                            "revision = str(3)", "revision = f'{3:04d}'"]:
+            with self.subTest(form=declaration):
+                changed = original.replace(b"revision = '0003'", declaration.encode())
+                self.assert_shared_metadata_rejected(changed)
+        for field in ["revision", "down_revision", "branch_labels", "depends_on"]:
+            changed = b"\n".join(line for line in original.split(b"\n")
+                                   if not line.startswith((field + " = ").encode()))
+            with self.subTest(missing=field):
+                self.assert_shared_metadata_rejected(changed)
+
+    def test_definition_time_expressions_and_unrecognised_module_statements_reject(self):
+        original = self.files["migrations/versions/0003_fixture.py"]
+        variants = [
+            original.replace(b"def upgrade():", b"def upgrade(value=(revision := '9999')):"),
+            original.replace(b"def upgrade():", b"@rewrite_metadata\ndef upgrade():"),
+            original.replace(b"def upgrade():", b"def upgrade() -> (revision := '9999'):"),
+            original.replace(b"def upgrade():", b"def upgrade[T]():"),
+            original + b"type revision = str\n",
+            original + b"class Other:\n    globals()['revision'] = '9999'\n",
+            original + b"exec(never_execute_this)\n",
+        ]
+        for index, source in enumerate(variants):
+            with self.subTest(form=index):
+                self.assert_shared_metadata_rejected(source)
+
+    def test_canonical_docstring_imports_and_inert_function_bodies_remain_supported(self):
+        name = "migrations/versions/0003_fixture.py"
+        source = (b'"""Metadata words such as revision in a docstring are inert."""\n'
+                  b"from alembic import op\nimport sqlalchemy as sa\n" + self.files[name]
+                  + b"def downgrade():\n    revision = 'body-local-not-module'\n"
+                  b"    raise AssertionError('MUST NOT EXECUTE')\n")
+        files = {**self.files, name: source}
+        shared = tuple(sorted((k, v) for k, v in files.items()
+                              if k in policy.MIGRATION_SUPPORT or k.startswith("migrations/versions/")))
+        decision = self.decide(files=files, approval=replace(self.approved, migration_files=shared),
+                               runtime=replace(self.runtime, migration_files=shared))
+        self.assertTrue(decision.compatible)
+        self.assertFalse(decision.activation_authorized)
+
     def test_snapshot_identity_schema_shape_and_reader_are_pinned(self):
         for value, code in [(replace(self.schema, evidence_id="another"), "evidence_invalid"),
                             (replace(self.schema, reader="untrusted-reader"), "evidence_invalid"),
