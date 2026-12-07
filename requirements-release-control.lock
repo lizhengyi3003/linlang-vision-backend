@@ -1,0 +1,5 @@
+# Control-side ONLY: CPython 3.12 / Linux x86_64 GNU, dbus-fast 5.2.0.
+# Do not install into the application/GPU venv. No installation authorization.
+# Exact publisher wheel qualified in the separate private fixture records.
+# No platform marker that silently skips this requirement on other targets.
+dbus-fast @ https://files.pythonhosted.org/packages/ac/d8/528ce993791bc06fb5bc8b8abef87f49240945302e858a1d6894073e7c54/dbus_fast-5.2.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl --hash=sha256:236327794a5957238e83c363809903b6a47d1f4fecd64831a29fd09458d90f0e
