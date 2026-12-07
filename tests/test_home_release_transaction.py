@@ -496,6 +496,168 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(out.primary.code, "loaded_contract_invalid")
         self.assert_no_activation()
 
+    def test_observed_takeover_cannot_regain_rollback_authority_from_old_owned_snapshot(self):
+        for resource in ("current", "dropin", "process", "loaded", "lock"):
+            with self.subTest(resource=resource):
+                self.setUp()
+                original = self.ports.inspect
+                observed = []
+
+                def inspect(scope, call):
+                    if call.stage == "inspect" and self.ports.counts["health"] and not observed:
+                        owned = self.ports.native
+                        if resource == "loaded":
+                            self.ports.native = replace(owned, loaded=replace(owned.loaded,
+                                                       exec_identity="9" * 64))
+                        elif resource == "lock":
+                            self.ports.native = replace(owned, lock_identity="foreign-lock")
+                        else:
+                            self.ports.foreign(resource)
+                        observed.append(self.ports.native)
+                        try:
+                            return original(scope, call)
+                        finally:
+                            # A foreign B was observed; old owned A is available to cleanup.
+                            self.ports.native = owned
+                    return original(scope, call)
+
+                with patch.object(self.ports, "inspect", side_effect=inspect):
+                    out = self.run_tx()
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(self.ports.counts["restart"], 1)
+                self.assertEqual(out.status, "ownership_lost", out)
+                self.assertEqual(out.primary.stage, "ownership")
+                self.assertFalse(out.rollback_verified)
+                self.assertTrue(out.requires_operator)
+                for stage in ("restore_current", "restore_dropin", "rollback.reload", "rollback.restart"):
+                    self.assertEqual(self.ports.counts[stage], 0, stage)
+                self.assertEqual(self.ports.counts["release"], 1)
+                self.assertFalse(self.ports.locked)
+
+    def test_takeover_seen_during_cleanup_keeps_primary_and_stops_restore(self):
+        def fail():
+            raise RuntimeError("synthetic after-effect failure")
+
+        self.ports.hook("set_dropin", "after", fail)
+        original = self.ports.inspect
+        observed = []
+
+        def inspect(scope, call):
+            if call.stage == "rollback.inspect" and not observed:
+                owned = self.ports.native
+                self.ports.foreign()
+                observed.append(self.ports.native)
+                try:
+                    return original(scope, call)
+                finally:
+                    self.ports.native = owned
+            return original(scope, call)
+
+        controller = tx._Transaction(self.verified, self.approval, self.scope, self.window,
+                                     self.ports, self.clock.wall, self.clock.monotonic,
+                                     lambda: self.clock.cancelled)
+        with patch.object(self.ports, "inspect", side_effect=inspect):
+            out = controller.run()
+        self.assertEqual(out.status, "ownership_lost", out)
+        self.assertEqual(out.primary.stage, "set_dropin")
+        self.assertEqual([(f.stage, f.code) for f in out.failures],
+                         [("set_dropin", "adapter_failed"), ("ownership", "control_taken_over")])
+        self.assertFalse(out.rollback_verified)
+        for stage in ("restore_current", "restore_dropin", "rollback.reload", "rollback.restart"):
+            self.assertEqual(self.ports.counts[stage], 0, stage)
+        self.assertEqual(self.ports.counts["release"], 1)
+
+        # Even after cleanup exits, old A cannot clear the observed takeover latch.
+        count = len(self.ports.calls)
+        with self.assertRaises(tx._Abort) as rejected:
+            controller.recognize(self.ports.native)
+        self.assertEqual(rejected.exception.status, "ownership_lost")
+        with self.assertRaises(tx._Abort):
+            controller.rollback()
+        self.assertEqual(len(self.ports.calls), count)
+
+    def _same_source_baseline(self):
+        sha = self.verified.selection.source_sha
+        baseline = replace(self.scope.baseline,
+                           loaded=replace(self.scope.baseline.loaded, release_sha=sha), running_sha=sha)
+        self.scope = replace(self.scope, baseline=baseline)
+        self.approval = replace(self.approval, runtime_source_sha=sha)
+        self.window = replace(self.window, scope_digest=tx.scope_fingerprint(self.scope))
+        self.ports.scope, self.ports.native = self.scope, baseline
+        self.ports.evidence = replace(self.ports.evidence, native=baseline,
+                                     runtime=replace(self.ports.evidence.runtime, source_sha=sha))
+        decision = tx.assess_release(self.verified, approval=self.approval,
+                                    runtime=self.ports.evidence.runtime,
+                                    schema=self.ports.evidence.schema, now=NOW)
+        self.assertTrue(decision.compatible, decision)
+        self.assertFalse(decision.activation_authorized)
+        self.assertNotEqual(self.scope.candidate_loaded.exec_identity, baseline.loaded.exec_identity)
+        self.assertNotEqual(self.scope.candidate_dropin_digest, baseline.dropin.value)
+
+    def test_same_sha_restart_after_effect_restores_baseline_start_context(self):
+        self._same_source_baseline()
+        candidate = []
+        restored = []
+
+        def fail_after_restart():
+            candidate.append(self.ports.native)
+            raise RuntimeError("synthetic after-effect failure")
+
+        self.ports.hook("restart", "after", fail_after_restart)
+        self.ports.hook("rollback.restart", "after", lambda: restored.append(self.ports.native))
+        out = self.run_tx()
+        self.assertEqual(out.primary.stage, "restart")
+        self.assertEqual(out.status, "failed_rolled_back", out)
+        self.assertTrue(out.rollback_verified)
+        self.assertEqual(self.ports.counts["restart"], 1)
+        self.assertEqual(self.ports.counts["rollback.restart"], 1)
+        self.assertEqual(restored[0].loaded, self.scope.baseline.loaded)
+        self.assertNotEqual(restored[0].invocation_id, candidate[0].invocation_id)
+        self.assertNotEqual(restored[0].invocation_id, self.scope.baseline.invocation_id)
+        self.assertEqual(restored[0].invocation_owner, candidate[0].invocation_owner)
+        self.assertEqual(self.ports.counts["release"], 1)
+
+    def test_same_sha_restart_before_effect_does_not_restart_unchanged_baseline(self):
+        self._same_source_baseline()
+
+        def fail_before_restart():
+            raise RuntimeError("synthetic before-effect failure")
+
+        self.ports.hook("restart", "before", fail_before_restart)
+        out = self.run_tx()
+        self.assertEqual(out.primary.stage, "restart")
+        self.assertEqual(out.status, "failed_rolled_back", out)
+        self.assertTrue(out.rollback_verified)
+        self.assertEqual(self.ports.counts["restart"], 1)
+        self.assertEqual(self.ports.counts["rollback.restart"], 0)
+        self.assertEqual(self.ports.native.loaded, self.scope.baseline.loaded)
+        self.assertEqual(self.ports.native.invocation_id, self.scope.baseline.invocation_id)
+        self.assertEqual(self.ports.native.invocation_owner, self.scope.baseline.invocation_owner)
+        self.assertEqual(self.ports.counts["release"], 1)
+
+    def test_same_sha_rollback_restart_without_new_invocation_is_not_verified(self):
+        self._same_source_baseline()
+        original = self.ports.restart
+
+        def restart(scope, call):
+            if call.stage == "rollback.restart":
+                return self.ports.step(call, lambda: None)
+            return original(scope, call)
+
+        def fail_after_restart():
+            raise RuntimeError("synthetic after-effect failure")
+
+        self.ports.hook("restart", "after", fail_after_restart)
+        with patch.object(self.ports, "restart", side_effect=restart):
+            out = self.run_tx()
+        self.assertEqual(out.status, "needs_operator", out)
+        self.assertFalse(out.rollback_verified)
+        self.assertEqual(out.primary.stage, "restart")
+        self.assertEqual((out.failures[-1].stage, out.failures[-1].code),
+                         ("rollback.restart", "old_restart_not_verified"))
+        self.assertEqual(self.ports.counts["rollback.restart"], 1)
+        self.assertEqual(self.ports.counts["release"], 1)
+
     def test_no_ambient_filesystem_database_or_native_execution(self):
         with patch("builtins.open", side_effect=AssertionError("no ambient file read")):
             out = self.run_tx()

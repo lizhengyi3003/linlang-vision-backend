@@ -109,9 +109,18 @@ Call次数有限，健康最多121轮；wait不前进立即失败，无限callba
 通过tx marker/expected value和原生identity证明发生了什么，不能按异常就假定完全未写。
 只写了current时只恢复current；drop-in已写才恢复它；未启动candidate不为回退重启旧进程。
 
+一旦本事务明确观测到ownership_lost（含恢复阶段），即永久锁存此事实；随后旧己方snapshot
+重新出现也不恢复控制写权。禁止继续restore/reload/restart，仍尝试释放自己的Lease并保留
+原primary及已发生的cleanup证据；该锁存不证明未被观测的外部变更具有原子隔离。
+
 恢复按drop-in/current已发生项收口，再按需要reload、必要时一次旧版restart，核旧精确SHA/
 API/双模型与进程归属。新inode恢复receipt可由本tx继续持有；callback不得把历史baseline
 指纹直接当当前所有权。每次实际restore/restart前都要拒绝外部接管/ABA。
+
+是否恢复启动按baseline与当前InvocationID/owner/SHA三元组判断，不能只比SHA。同SHA但已
+产生候选新invocation时，也必须在恢复的baseline Loaded规范下受控restart，并确认新的己方
+invocation与旧精确健康；若before-effect失败且原baseline invocation未动，则不额外restart。
+恢复restart无副作用/仍留候选invocation不能标rollback_verified。
 
 current、drop-in、loaded规范、lock inode或InvocationID被外部改变/读错时，不覆盖或杀未知
 进程，保留primary与cleanup逐阶段failure并进入ownership_lost/needs_operator。

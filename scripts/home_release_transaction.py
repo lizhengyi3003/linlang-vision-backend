@@ -216,6 +216,7 @@ class _Transaction:
         self.commit_attempted = False
         self.committed = False
         self.rollback_verified = False
+        self.ownership_lost = False
 
     def clock(self):
         try:
@@ -317,6 +318,15 @@ class _Transaction:
         self.expected_loaded = s.baseline.loaded
 
     def recognize(self, native):
+        _need(not self.ownership_lost, "ownership", "ownership_previously_lost", "ownership_lost")
+        try:
+            return self._recognize(native)
+        except _Abort as error:
+            if error.status == "ownership_lost":
+                self.ownership_lost = True
+            raise
+
+    def _recognize(self, native):
         _need(type(native) is Native and native.lock_identity == self.scope.lock_identity,
               "ownership", "native_scope_changed", "ownership_lost")
         for name, expected in self.expected_entries.items():
@@ -474,6 +484,7 @@ class _Transaction:
         self.inspect(active)  # Preserve commit fact, but report a later detected takeover/cleanup failure.
 
     def rollback(self):
+        _need(not self.ownership_lost, "ownership", "ownership_previously_lost", "ownership_lost")
         deadline = self.clock() + self.scope.cleanup_seconds
         native = self.inspect(deadline, True)
         self.pending_entries.clear()
@@ -494,12 +505,18 @@ class _Transaction:
                   "rollback.reload", "old_loaded_configuration_mismatch")
             self.pending_loaded = None
         native = self.inspect(deadline, True)
-        if native.running_sha != self.scope.baseline.running_sha:
+        old = self.scope.baseline
+        if ((native.invocation_id, native.invocation_owner, native.running_sha)
+                != (old.invocation_id, old.invocation_owner, old.running_sha)):
+            previous_invocation = native.invocation_id
             self.pending_restart = self.scope.baseline.running_sha
             self.journal("rollback_restart_intent", deadline, True)
             self.inspect(deadline, True)
             self.call("restart", deadline, cleanup=True, stage="rollback.restart")
-            _need(self.inspect(deadline, True).running_sha == self.pending_restart,
+            restored = self.inspect(deadline, True)
+            _need(restored.running_sha == self.pending_restart
+                  and restored.loaded == old.loaded and restored.invocation_owner == self.tx
+                  and restored.invocation_id != previous_invocation,
                   "rollback.restart", "old_restart_not_verified")
             self.pending_restart = None
         self.ready(self.scope.baseline.running_sha, deadline, True)
@@ -516,8 +533,12 @@ class _Transaction:
             abort = error if isinstance(error, _Abort) else _Abort("cancel", "cancelled", "cancelled")
             self.failures.append(abort.failure)
             status = abort.status
+            if abort.status == "ownership_lost":
+                self.ownership_lost = True
             if self.commit_attempted:
                 status = "needs_operator"  # Commit acknowledgement/durability is uncertain; never undo blindly.
+            elif self.ownership_lost:
+                status = "ownership_lost"  # A historical owned snapshot cannot reauthorize recovery.
             elif self.attempted:
                 try:
                     self.rollback()
