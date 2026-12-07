@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, create_engine, event
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, Index, create_engine, event, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .settings import DATA, DAY
@@ -75,6 +75,37 @@ class Subject(Base):
     active_revision: Mapped[int | None]
     created_at: Mapped[float] = mapped_column(default=timestamp)
     updated_at: Mapped[float] = mapped_column(default=timestamp)
+
+
+class PersonnelTerm(Base):
+    __tablename__ = "personnel_terms"
+    id: Mapped[str] = mapped_column(primary_key=True, default=identifier)
+    kind: Mapped[str]
+    name: Mapped[str]
+    name_key: Mapped[str]
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("personnel_terms.id", ondelete="RESTRICT"))
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="1")
+    __table_args__ = (
+        CheckConstraint("kind IN ('person_type', 'department', 'position', 'tag')", name="ck_personnel_kind"),
+        CheckConstraint("kind = 'department' OR parent_id IS NULL", name="ck_personnel_parent_kind"),
+        CheckConstraint("parent_id IS NULL OR parent_id <> id", name="ck_personnel_not_self_parent"),
+        Index("uq_personnel_term_name", "kind", func.coalesce(parent_id, ""), "name_key", unique=True),
+    )
+
+
+class PersonnelProfile(Base):
+    __tablename__ = "personnel_profiles"
+    subject_id: Mapped[str] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True)
+    external_code: Mapped[str | None]
+    person_type_id: Mapped[str | None] = mapped_column(ForeignKey("personnel_terms.id", ondelete="RESTRICT"))
+    department_id: Mapped[str | None] = mapped_column(ForeignKey("personnel_terms.id", ondelete="RESTRICT"))
+    position_id: Mapped[str | None] = mapped_column(ForeignKey("personnel_terms.id", ondelete="RESTRICT"))
+
+
+class PersonnelTag(Base):
+    __tablename__ = "personnel_tags"
+    subject_id: Mapped[str] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True)
+    tag_id: Mapped[str] = mapped_column(ForeignKey("personnel_terms.id", ondelete="RESTRICT"), primary_key=True)
 
 
 class Photo(Base):

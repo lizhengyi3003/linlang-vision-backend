@@ -5,7 +5,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import accounts, agent, archive, monitor
+from . import accounts, agent, archive, monitor, personnel
 from .runtime import Runtime
 from .gateway import RequestBudgetMiddleware
 from .security import valid_origin
@@ -59,7 +59,7 @@ def health(request: Request):
             "object": runtime.object_state}, "camera": runtime.camera_state}
 
 
-for router in (accounts.router, archive.router, monitor.router, agent.router):
+for router in (accounts.router, archive.router, monitor.router, agent.router, personnel.router):
     app.include_router(router)
 
 
