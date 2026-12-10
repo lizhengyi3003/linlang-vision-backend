@@ -768,6 +768,16 @@ class ScreeningTaskReducer:
         elif target is TaskState.CANCELLED:
             raise ValueError("cancelled requires typed StopConfirmation")
         elif target in {TaskState.SUCCEEDED, TaskState.PARTIAL, TaskState.FAILED}:
+            # Completion is a worker-originated write. Require explicit proof
+            # that this caller still owns the current execution; never fill
+            # omitted values from the task snapshot.
+            if execution_generation is None or worker_lease_id is None:
+                raise ValueError("running completion requires the current worker lease and generation")
+            _u64(execution_generation, "execution_generation", positive=True)
+            _text(worker_lease_id, "worker_lease_id")
+            if (execution_generation != current.execution_generation
+                    or worker_lease_id != current.worker_lease_id):
+                raise ValueError("running completion worker fencing mismatch")
             if type(plan_complete) is not bool:
                 raise ValueError("plan_complete must be an explicit boolean proof")
             complete = plan_complete
@@ -1161,7 +1171,8 @@ class ScreeningTaskReducer:
         updated = replace(proposed, state=target, state_version=current.state_version + 1,
                           updated_at=now, stop_state=stop, execution_generation=generation,
                           worker_lease_id=lease, plan_complete=plan_complete,
-                          failure_code=detail if target in {TaskState.FAILED, TaskState.BLOCKED} else proposed.failure_code)
+                          failure_code=(detail if event_type in {"task.failed", "task.blocked"}
+                                        else proposed.failure_code))
         self._tasks[current.task_id] = updated
         self._last_seq[current.task_id] = seq
         self._events[(current.task_id, seq)] = event

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 import unittest
 from dataclasses import FrozenInstanceError, replace
@@ -108,7 +109,8 @@ class ScreeningTaskStateTests(unittest.TestCase):
         self.reducer.add_result(task_id="task-1", actor=self.alice, worker_generation=1,
                                 worker_lease_id="lease-task-1", result=result("task-1"), event_id="result-event")
         done = self.reducer.transition(task_id="task-1", actor=self.alice, target=TaskState.SUCCEEDED,
-                                       now=21, event_id="success", plan_complete=True)
+                                       now=21, event_id="success", plan_complete=True,
+                                       execution_generation=1, worker_lease_id="lease-task-1")
         self.assertEqual(done.state, TaskState.SUCCEEDED)
         self.assertEqual(done.evaluated_count, 1)
         self.assertEqual(done.hit_result_count, 0)
@@ -123,7 +125,8 @@ class ScreeningTaskStateTests(unittest.TestCase):
                                 result=result("task-1", "in-2", "result-2", Evaluation.ERROR,
                                               ordinal=1, error_code="decode-failed"), event_id="result-2")
         partial = self.reducer.transition(task_id="task-1", actor=self.alice, target=TaskState.PARTIAL,
-                                          now=30, event_id="partial", plan_complete=True)
+                                          now=30, event_id="partial", plan_complete=True,
+                                          execution_generation=1, worker_lease_id="lease-task-1")
         self.assertEqual(partial.state, TaskState.PARTIAL)
         self.assertEqual([r.evaluation for r in partial.results], [Evaluation.NO_HIT, Evaluation.ERROR])
 
@@ -300,7 +303,8 @@ class ScreeningTaskStateTests(unittest.TestCase):
                                 worker_lease_id="lease-task-1", result=result("task-1"), event_id="result")
         failed = self.reducer.transition(task_id="task-1", actor=self.alice, target=TaskState.FAILED,
                                          now=21, event_id="failed", plan_complete=False,
-                                         failure_code="source-interrupted")
+                                         failure_code="source-interrupted", execution_generation=1,
+                                         worker_lease_id="lease-task-1")
         self.assertEqual(failed.state, TaskState.FAILED)
         self.assertEqual(failed.failure_code, "source-interrupted")
         self.assertEqual(failed.results[0].evaluation, Evaluation.NO_HIT)
@@ -414,6 +418,137 @@ class ScreeningTaskStateTests(unittest.TestCase):
         self.assertEqual([item.task_id for item in page.items], ["task-a", "task-b"])
         self.assertEqual(page.state, HistoryState.COMPLETE)
         self.assertEqual(page.total, 2)
+
+    def test_running_terminal_transitions_require_exact_worker_fencing(self):
+        targets = (TaskState.SUCCEEDED, TaskState.PARTIAL, TaskState.FAILED)
+        invalid_proofs = (
+            ("old-generation", 0, "lease-task-1"),
+            ("future-generation", 2, "lease-task-1"),
+            ("wrong-lease", 1, "another-worker"),
+            ("missing-generation", None, "lease-task-1"),
+            ("missing-lease", 1, None),
+            ("boolean-generation", True, "lease-task-1"),
+            ("non-string-lease", 1, 7),
+        )
+
+        def prepare(target):
+            reducer = ScreeningTaskReducer(limits())
+            who = actor()
+            inputs = (image("in-1", 0), image("in-2", 1)) if target is TaskState.PARTIAL else (image(),)
+            start_running(reducer, who=who, inputs=inputs)
+            if target is TaskState.SUCCEEDED:
+                reducer.add_result(task_id="task-1", actor=who, worker_generation=1,
+                                   worker_lease_id="lease-task-1", result=result("task-1"), event_id="result")
+            elif target is TaskState.PARTIAL:
+                reducer.add_result(task_id="task-1", actor=who, worker_generation=1,
+                                   worker_lease_id="lease-task-1", result=result("task-1"), event_id="usable")
+                reducer.add_result(task_id="task-1", actor=who, worker_generation=1,
+                                   worker_lease_id="lease-task-1",
+                                   result=result("task-1", "in-2", "error-result", Evaluation.ERROR,
+                                                 ordinal=1, error_code="decode-failed"), event_id="failed-input")
+            return reducer, who
+
+        for target in targets:
+            for proof_name, generation, lease in invalid_proofs:
+                with self.subTest(target=target.value, proof=proof_name):
+                    reducer, who = prepare(target)
+                    before_tasks = dict(reducer.tasks)
+                    before_events = dict(reducer.events)
+                    before_seq = dict(reducer._last_seq)
+                    before_revision = reducer._revision
+                    complete = target in {TaskState.SUCCEEDED, TaskState.PARTIAL}
+                    failure = "source-interrupted" if target is TaskState.FAILED else None
+                    with self.assertRaises(ValueError):
+                        reducer.transition(task_id="task-1", actor=who, target=target, now=30,
+                                           event_id="rejected-" + proof_name,
+                                           execution_generation=generation, worker_lease_id=lease,
+                                           plan_complete=complete, failure_code=failure)
+                    self.assertEqual(dict(reducer.tasks), before_tasks)
+                    self.assertEqual(dict(reducer.events), before_events)
+                    self.assertEqual(reducer._last_seq, before_seq)
+                    self.assertEqual(reducer._revision, before_revision)
+                    completed = reducer.transition(
+                        task_id="task-1", actor=who, target=target, now=31,
+                        event_id="valid-" + proof_name, execution_generation=1,
+                        worker_lease_id="lease-task-1", plan_complete=complete,
+                        failure_code=failure)
+                    self.assertEqual(completed.state, target)
+
+    def test_failed_task_dispatch_metadata_preserves_failure_and_event_detail(self):
+        states = (ReceiptState.UNKNOWN, ReceiptState.COMMITTED, ReceiptState.FAILED)
+
+        def assert_event_detail(reducer, event, event_type, dispatch_id):
+            payload = json.dumps({"task_id": "task-1", "type": event_type,
+                                  "detail": dispatch_id, "state": TaskState.FAILED.value,
+                                  "revision": event.revision}, sort_keys=True, separators=(",", ":"))
+            self.assertEqual(event.event_type, event_type)
+            self.assertEqual(event.payload_sha256, hashlib.sha256(payload.encode("utf-8")).hexdigest())
+
+        for receipt_state in states:
+            with self.subTest(receipt_state=receipt_state.value):
+                reducer = ScreeningTaskReducer(limits())
+                who = actor()
+                start_running(reducer, who=who)
+                reducer.add_result(task_id="task-1", actor=who, worker_generation=1,
+                                   worker_lease_id="lease-task-1",
+                                   result=result("task-1", evaluation=Evaluation.HIT), event_id="hit")
+                capture = Capture("capture-1", "task-1", "result-1", who.actor_id, 21,
+                                  Availability.AVAILABLE, DIGEST)
+                reducer.add_capture(task_id="task-1", actor=who, worker_generation=1,
+                                    worker_lease_id="lease-task-1", capture=capture, event_id="capture")
+                before_failure = reducer.transition(
+                    task_id="task-1", actor=who, target=TaskState.FAILED, now=22,
+                    event_id="source-failed", plan_complete=False,
+                    failure_code="source-interrupted", execution_generation=1,
+                    worker_lease_id="lease-task-1")
+                stable = (before_failure.failure_code, before_failure.results,
+                          before_failure.model_binding, before_failure.actor_context,
+                          before_failure.state)
+
+                pending_task, pending_receipt, created = reducer.dispatch(
+                    task_id="task-1", actor=who, dispatch_id="dispatch-1",
+                    capture_id="capture-1", target_scope="office", intent_id="intent-1",
+                    payload_sha256=digest("dispatch-payload"), now=23,
+                    event_id="dispatch-pending-event")
+                self.assertTrue(created)
+                self.assertEqual(pending_receipt.state, ReceiptState.PENDING)
+                self.assertEqual((pending_task.failure_code, pending_task.results,
+                                  pending_task.model_binding, pending_task.actor_context,
+                                  pending_task.state), stable)
+                pending_event = reducer.events[("task-1", reducer._last_seq["task-1"])]
+                assert_event_detail(reducer, pending_event, "task.dispatch_pending", "dispatch-1")
+                before_replay = reducer._revision
+                same_task, same_receipt, created = reducer.dispatch(
+                    task_id="task-1", actor=who, dispatch_id="different-id",
+                    capture_id="capture-1", target_scope="office", intent_id="intent-1",
+                    payload_sha256=digest("dispatch-payload"), now=24,
+                    event_id="dispatch-replay-event")
+                self.assertFalse(created)
+                self.assertEqual(same_receipt, pending_receipt)
+                self.assertEqual((same_task.failure_code, same_task.results,
+                                  same_task.model_binding, same_task.actor_context,
+                                  same_task.state), stable)
+                self.assertEqual(reducer._revision, before_replay)
+
+                message_id = "office-message-1" if receipt_state is ReceiptState.COMMITTED else None
+                resolved_task, resolved_receipt = reducer.resolve_dispatch(
+                    task_id="task-1", actor=who, dispatch_id="dispatch-1", state=receipt_state,
+                    now=25, event_id="dispatch-resolved-event", message_id=message_id)
+                self.assertEqual(resolved_receipt.state, receipt_state)
+                self.assertEqual((resolved_task.failure_code, resolved_task.results,
+                                  resolved_task.model_binding, resolved_task.actor_context,
+                                  resolved_task.state), stable)
+                resolved_event = reducer.events[("task-1", reducer._last_seq["task-1"])]
+                assert_event_detail(reducer, resolved_event, "task.dispatch_resolved", "dispatch-1")
+                before_resolved_replay = reducer._revision
+                replay_task, replay_receipt = reducer.resolve_dispatch(
+                    task_id="task-1", actor=who, dispatch_id="dispatch-1", state=receipt_state,
+                    now=26, event_id="dispatch-resolved-replay", message_id=message_id)
+                self.assertEqual(replay_receipt, resolved_receipt)
+                self.assertEqual((replay_task.failure_code, replay_task.results,
+                                  replay_task.model_binding, replay_task.actor_context,
+                                  replay_task.state), stable)
+                self.assertEqual(reducer._revision, before_resolved_replay)
 
 
 if __name__ == "__main__":
