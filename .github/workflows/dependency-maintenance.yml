@@ -1,0 +1,65 @@
+name: Dependency maintenance
+'on':
+  workflow_run:
+    workflows:
+    - Backend CI and release
+    types:
+    - completed
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: dependency-maintenance
+  cancel-in-progress: false
+jobs:
+  maintain:
+    name: Dependency maintenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+    - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+      with:
+        script: |
+          // Runs only trusted default-branch code. Never checks out or executes PR files.
+          const owner = context.repo.owner;
+          const repo = context.repo.repo;
+          const required = ["check"];
+          const eventRun = context.payload.workflow_run;
+          if (eventRun && (eventRun.event !== 'pull_request' || eventRun.conclusion !== 'success' || eventRun.head_repository?.full_name !== `${owner}/${repo}`)) return;
+          const pulls = await github.paginate(github.rest.pulls.list, {owner, repo, state: 'open', base: 'main', per_page: 100});
+          for (const candidate of pulls) {
+            if (candidate.draft || candidate.user.login !== 'dependabot[bot]' || candidate.head.repo?.full_name !== `${owner}/${repo}`) continue;
+            if (eventRun && candidate.head.sha !== eventRun.head_sha) continue;
+            const {data: pr} = await github.rest.pulls.get({owner, repo, pull_number: candidate.number});
+            if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' || pr.user.login !== 'dependabot[bot]') continue;
+            const files = await github.paginate(github.rest.pulls.listFiles, {owner, repo, pull_number: pr.number, per_page: 100});
+            const allowed = /(^|\/)(package\.json|package-lock\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|requirements[^/]*\.(txt|lock)|pyproject\.toml|uv\.lock|poetry\.lock|Directory\.Packages\.props|packages\.lock\.json)$/;
+            if (!files.length || files.some(f => f.status === 'removed' || f.status === 'renamed' || !allowed.test(f.filename))) continue;
+            const commits = await github.paginate(github.rest.pulls.listCommits, {owner, repo, pull_number: pr.number, per_page: 100});
+            if (!commits.length || commits.some(c => c.author?.login !== 'dependabot[bot]' || !c.commit.verification?.verified)) continue;
+            const updates = commits.flatMap(c => [...c.commit.message.matchAll(/update-type:\s*(version-update:semver-[a-z]+)/g)].map(m => m[1]));
+            if (!updates.length || updates.some(x => !['version-update:semver-patch', 'version-update:semver-minor'].includes(x))) continue;
+            const checks = await github.paginate(github.rest.checks.listForRef, {owner, repo, ref: pr.head.sha, per_page: 100, filter: 'latest'});
+            if (required.some(name => !checks.some(c => c.name === name && c.app?.id === 15368 && c.status === 'completed' && c.conclusion === 'success'))) continue;
+            if (checks.some(c => c.name !== 'Dependency maintenance' && (c.status !== 'completed' || !['success', 'skipped', 'neutral'].includes(c.conclusion)))) continue;
+            const {data: statuses} = await github.rest.repos.getCombinedStatusForRef({owner, repo, ref: pr.head.sha});
+            if (statuses.total_count && statuses.state !== 'success') continue;
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {owner, repo, pull_number: pr.number, per_page: 100});
+            const latest = new Map();
+            for (const review of reviews) if (['APPROVED','CHANGES_REQUESTED','DISMISSED'].includes(review.state)) latest.set(review.user.login, review.state);
+            if ([...latest.values()].includes('CHANGES_REQUESTED')) continue;
+            const {data: fresh} = await github.rest.pulls.get({owner, repo, pull_number: pr.number});
+            if (fresh.head.sha !== pr.head.sha || fresh.state !== 'open' || fresh.draft) continue;
+            try {
+              await github.graphql('mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }', {id: fresh.node_id});
+              core.info(`Enabled protected auto-merge for #${fresh.number} at ${fresh.head.sha}`);
+            } catch (error) {
+              core.warning(`#${fresh.number}: ${error.message}`);
+            }
+          }
