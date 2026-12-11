@@ -1,7 +1,7 @@
 alembic==1.17.2
 fastapi==0.165.0
 httpx==0.29.0
-cryptography==46.0.3
+cryptography==51.0.1
 numpy==2.5.5
 opencv-python==5.1.0.95
 pillow==13.0.0
