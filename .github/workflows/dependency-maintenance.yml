@@ -57,9 +57,16 @@ jobs:
             const {data: fresh} = await github.rest.pulls.get({owner, repo, pull_number: pr.number});
             if (fresh.head.sha !== pr.head.sha || fresh.state !== 'open' || fresh.draft) continue;
             try {
-              await github.graphql('mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }', {id: fresh.node_id});
-              core.info(`Enabled protected auto-merge for #${fresh.number} at ${fresh.head.sha}`);
+              if (fresh.mergeable_state === 'clean') {
+                const {data: merged} = await github.rest.pulls.merge({owner, repo, pull_number: fresh.number, merge_method: 'squash', sha: fresh.head.sha});
+                if (!merged.merged) throw new Error(merged.message || 'Protected merge declined');
+                core.info(`Merged verified dependency PR #${fresh.number} at ${fresh.head.sha}`);
+              } else {
+                await github.graphql('mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }', {id: fresh.node_id});
+                core.info(`Enabled protected auto-merge for #${fresh.number} at ${fresh.head.sha}`);
+              }
             } catch (error) {
               core.warning(`#${fresh.number}: ${error.message}`);
             }
           }
+        retries: 3
