@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}{{ sys_cfg.system_name }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  {% block extra_css %}{% endblock %}
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  {% block header %}
+  {% if user %}
+  <header class="topbar-customs py-2 px-3 d-flex align-items-center justify-content-between">
+    <div class="d-flex align-items-center gap-2">
+      {% if sys_cfg.icon_url %}
+      <img src="{{ sys_cfg.icon_url }}" alt="图标" class="brand-icon" />
+      {% endif %}
+      <span class="brand-title">{{ sys_cfg.system_name }}</span>
+      <span class="badge bg-info text-dark">工作台 {{ workbench_version }}</span>
+    </div>
+    <div class="d-flex align-items-center gap-3 small">
+      <span>当前用户：<strong>{{ user.username }}</strong></span>
+      <span class="badge {% if user.is_admin %}bg-warning text-dark{% else %}bg-light text-dark{% endif %}">{{ user.role_label }}</span>
+      {% if user.is_admin %}
+      <a href="/admin" class="btn btn-sm btn-outline-light">进入管理端</a>
+      {% endif %}
+      <button type="button" class="btn btn-sm btn-danger" data-app-click="AppUtils.doLogout" data-app-args="[]">退出登录</button>
+    </div>
+  </header>
+  {% endif %}
+  {% endblock %}
+
+  {% block content %}{% endblock %}
+
+  {% block footer %}
+  {% if user %}
+  <footer class="site-footer d-flex justify-content-between align-items-center">
+    <span>{{ sys_cfg.workbench_footer }} · {{ workbench_version }}</span>
+    <span>识别与智能体结果须人工核验</span>
+  </footer>
+  {% endif %}
+  {% endblock %}
+
+  <script nonce="{{ csp_nonce }}">
+    window.APP_CONFIG = {
+      wsPort: {{ ws_port | default(8001) }},
+      wsTokenQueryEnabled: {{ 'true' if ws_token_query_enabled else 'false' }},
+      wsPublicBase: {{ (ws_public_base | tojson) if ws_public_base else 'null' }},
+      userId: {{ user.id if user else 'null' }},
+      username: {{ (user.username | tojson) if user else 'null' }},
+      role: {{ (user.role | tojson) if user else 'null' }},
+      isAdmin: {{ 'true' if (user and user.is_admin) else 'false' }}
+    };
+  </script>
+  <script nonce="{{ csp_nonce }}" src="/static/vendor/bootstrap.bundle.min.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/base.js"></script>
+  {% block extra_js %}{% endblock %}
+</body>
+</html>

@@ -2,6 +2,8 @@
 .env.*
 !.env.example
 .app-data/
+data/
+workspace/
 .tools/
 .venv/
 models/
