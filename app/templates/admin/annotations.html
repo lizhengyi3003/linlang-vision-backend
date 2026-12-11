@@ -1,0 +1,102 @@
+{% extends "admin/base_admin.html" %}
+{% block title %}标注与模型版本 - {{ sys_cfg.system_name }}{% endblock %}
+
+{% block admin_content %}
+<h4 class="fw-bold mb-1">数据标注、模型版本与系统配置</h4>
+<div class="small text-muted mb-3">FR-13：样本回流标注「周sir」或误报 → 导出 YOLO 训练集 → 分别管理与切换 YOLO11n / YOLO11l 权重</div>
+
+<div class="row g-3 mb-4">
+  <!-- 模型版本管理 -->
+  <div class="col-lg-6">
+    <div class="panel-card p-3 h-100">
+      <h6 class="fw-bold mb-2">YOLO11n / YOLO11l 权重版本</h6>
+      <form id="registerModelForm" class="row g-2 mb-3">
+        <div class="col-4">
+          <select id="modelTier" class="form-select form-select-sm">
+            <option value="YOLO11n">YOLO11n（实时/人流）</option>
+            <option value="YOLO11l">YOLO11l（静态/视频）</option>
+          </select>
+        </div>
+        <div class="col-4">
+          <input type="text" id="modelVerName" class="form-control form-control-sm" placeholder="版本标识，如 v1.2" required />
+        </div>
+        <div class="col-4">
+          <input type="file" id="modelFileInput" class="form-control form-control-sm" accept=".pt,.onnx" />
+        </div>
+        <div class="col-8">
+          <input type="text" id="modelFilePath" class="form-control form-control-sm" placeholder="或填写服务器本地权重路径（如 data/weights/best.pt）" />
+        </div>
+        <div class="col-4">
+          <button type="submit" class="btn btn-primary btn-sm w-100">登记权重版本</button>
+        </div>
+      </form>
+      <div class="table-responsive">
+        <table class="table table-sm align-middle mb-0 small">
+          <thead class="table-light">
+            <tr><th>档位 / 版本</th><th>文件</th><th>生效模式</th><th>操作</th></tr>
+          </thead>
+          <tbody id="modelVersionsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 动态系统名称与图标配置 -->
+  <div class="col-lg-6">
+    <div class="panel-card p-3 h-100">
+      <h6 class="fw-bold mb-2">系统名称与图标配置</h6>
+      <form id="systemConfigForm">
+        <div class="mb-2">
+          <label class="form-label small mb-1">系统名称</label>
+          <input type="text" id="sysNameInput" class="form-control form-control-sm" required />
+        </div>
+        <div class="row g-2 mb-2">
+          <div class="col-6">
+            <label class="form-label small mb-1">工作台页脚标识</label>
+            <input type="text" id="sysWbFooter" class="form-control form-control-sm" />
+          </div>
+          <div class="col-6">
+            <label class="form-label small mb-1">管理端页脚标识</label>
+            <input type="text" id="sysAdminFooter" class="form-control form-control-sm" />
+          </div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label small mb-1">自定义系统图标（可选 png/jpg）</label>
+          <input type="file" id="sysIconInput" class="form-control form-control-sm" accept="image/*" />
+        </div>
+        <button type="submit" class="btn btn-outline-primary btn-sm">保存系统配置</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- 数据标注与导出 -->
+<div class="panel-card p-3 mb-3">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h6 class="fw-bold mb-0">从筛查历史选取样本标注</h6>
+    <button class="btn btn-success btn-sm" data-app-click="AdminApp.exportDataset" data-app-args="[]">导出 YOLO 训练集 ZIP</button>
+  </div>
+  <div class="table-responsive mb-3">
+    <table class="table table-sm align-middle mb-0 small">
+      <thead class="table-light">
+        <tr><th>抓拍</th><th>任务来源</th><th>检测结果</th><th>操作者</th><th>标注操作</th></tr>
+      </thead>
+      <tbody id="annotateCandidatesBody"></tbody>
+    </table>
+  </div>
+
+  <h6 class="fw-bold mb-2">已标注样本列表</h6>
+  <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0 small">
+      <thead class="table-light">
+        <tr><th>样本来源</th><th>标注类别</th><th>标注人</th><th>导出状态</th><th>时间</th></tr>
+      </thead>
+      <tbody id="annotatedSamplesBody"></tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block admin_js %}
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.initAnnotationsPage());</script>
+{% endblock %}

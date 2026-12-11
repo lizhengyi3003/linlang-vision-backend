@@ -38,6 +38,7 @@ jobs:
           bash -n scripts/run.sh
           python -m unittest discover -s tests -v
           node --test runtime/dsh/*.test.mjs
+          node --test tests/test_app_public.mjs
 
   pack:
     needs: check
@@ -261,6 +262,57 @@ jobs:
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: ${{ steps.package.outputs.release_dir }}/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: false
+      - name: Build application source artifact
+        id: app_package
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          SOURCE_REPOSITORY_ID: ${{ github.repository_id }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_EVENT: ${{ github.event_name }}
+          SOURCE_RUN_ID: ${{ github.run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/linlang-app-release"
+          mkdir -p "$directory"
+          git archive --format=tar "$SOURCE_SHA" -- \
+            .env.example app.py app requirements-app.txt docs/framework.md \
+            > "$directory/app-source.tar"
+          (cd "$directory" && sha256sum app-source.tar > app-source.tar.sha256)
+          DIRECTORY="$directory" python -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          directory = Path(os.environ["DIRECTORY"])
+          digest = directory.joinpath("app-source.tar.sha256").read_text(encoding="utf-8").split()[0]
+          manifest = {
+              "schema": 1,
+              "kind": "application-source",
+              "repository": os.environ["SOURCE_REPOSITORY"],
+              "repository_id": int(os.environ["SOURCE_REPOSITORY_ID"]),
+              "ref": os.environ["SOURCE_REF"],
+              "event": os.environ["SOURCE_EVENT"],
+              "source_sha": os.environ["SOURCE_SHA"],
+              "run_id": int(os.environ["SOURCE_RUN_ID"]),
+              "run_attempt": int(os.environ["SOURCE_RUN_ATTEMPT"]),
+              "members": [".env.example", "app.py", "app/**", "requirements-app.txt", "docs/framework.md"],
+              "archive": "app-source.tar",
+              "archive_sha256": digest,
+          }
+          directory.joinpath("app-release.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+              encoding="utf-8",
+          )
+          print("Prepared application source; no activation performed.")
+          PY
+          printf 'release_dir=%s\nartifact_name=app-%s-%s-%s\n' "$directory" "$SOURCE_SHA" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.app_package.outputs.artifact_name }}
+          path: ${{ steps.app_package.outputs.release_dir }}/
           if-no-files-found: error
           retention-days: 14
           overwrite: false

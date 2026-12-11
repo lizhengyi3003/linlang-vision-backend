@@ -1,0 +1,648 @@
+"""FR-09/10/11/12/13 合规管理端服务：用户管控、聊天审计、大模型配置、标注导出、模型版本与系统配置。"""
+from __future__ import annotations
+
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from PIL import Image
+from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
+
+from app.config import AppSettings, DEFAULT_SYSTEM_PROMPT
+from app.models.database import DatabaseManager
+from app.models.entities import (
+    AnnotationSample,
+    AuditLog,
+    LlmConfig,
+    ModelVersion,
+    OfficeMessage,
+    ScreeningItem,
+    ScreeningTask,
+    SystemConfig,
+    User,
+    now_ts,
+)
+from app.services.office_service import OfficeService
+from app.services.presence_service import PresenceHub
+from app.services.security_service import AuthUser, SecurityService
+from app.services.vision_service import VisionService
+
+VALID_ROLES = {"admin", "officer"}
+VALID_MODES = {"static_image", "video_file", "lan_camera", "flow"}
+
+
+class AdminService:
+    def __init__(
+        self,
+        settings: AppSettings,
+        db: DatabaseManager,
+        security: SecurityService,
+        presence: PresenceHub,
+        office: OfficeService,
+        vision: VisionService,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.security = security
+        self.presence = presence
+        self.office = office
+        self.vision = vision
+
+    # --- FR-10 用户管理 ---
+    @staticmethod
+    def _serialize_user(user: User, current_admin_id: int) -> dict[str, Any]:
+        return {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role,
+            "role_label": "管理员" if user.role == "admin" else "普通关员",
+            "enabled": user.enabled,
+            "status_label": "启用" if user.enabled else "禁用",
+            "created_at": user.created_at,
+            "is_current": user.id == current_admin_id,
+        }
+
+    def list_users(
+        self,
+        actor: AuthUser,
+        *,
+        keyword: str = "",
+        role: str = "",
+        status: str = "",
+    ) -> list[dict[str, Any]]:
+        with self.db.read_session() as db:
+            stmt = select(User).order_by(User.id.asc())
+            kw = keyword.strip()
+            if kw:
+                stmt = stmt.where(User.username.contains(kw))
+            if role in VALID_ROLES:
+                stmt = stmt.where(User.role == role)
+            if status == "enabled":
+                stmt = stmt.where(User.enabled == True)  # noqa: E712
+            elif status == "disabled":
+                stmt = stmt.where(User.enabled == False)  # noqa: E712
+            rows = db.scalars(stmt).all()
+        return [self._serialize_user(u, actor.id) for u in rows]
+
+    def create_user(self, actor: AuthUser, *, username: str, role: str, password: str) -> dict[str, Any]:
+        uname = username.strip()
+        if not uname:
+            raise ValueError("用户名不能为空")
+        if role not in VALID_ROLES:
+            raise ValueError("角色仅支持管理员或普通关员")
+        if not password or len(password) < 6:
+            raise ValueError("初始密码不能为空且不少于 6 位")
+        try:
+            with self.db.session() as db:
+                row = User(
+                    username=uname,
+                    password_hash=self.security.hash_password(password),
+                    role=role,
+                    enabled=True,
+                )
+                db.add(row)
+                db.flush()
+                self.db.record_audit(
+                    db,
+                    actor_id=actor.id,
+                    actor_name=actor.username,
+                    action="account.create",
+                    target=uname,
+                    detail={"role": role},
+                )
+                out = self._serialize_user(row, actor.id)
+        except IntegrityError as exc:
+            raise ValueError("用户名已存在，请使用其他用户名") from exc
+        self.presence.broadcast_metrics()
+        return out
+
+    def reset_password(self, actor: AuthUser, target_user_id: int, new_password: str) -> dict[str, Any]:
+        if target_user_id == actor.id:
+            raise ValueError("当前登录账号不可在此重置密码")
+        if not new_password or len(new_password) < 6:
+            raise ValueError("新密码不能为空且不少于 6 位")
+        with self.db.session() as db:
+            row = db.get(User, target_user_id)
+            if row is None:
+                raise ValueError("账号不存在")
+            row.password_hash = self.security.hash_password(new_password)
+            row.updated_at = now_ts()
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="account.reset_password",
+                target=row.username,
+            )
+            return self._serialize_user(row, actor.id)
+
+    def set_user_enabled(self, actor: AuthUser, target_user_id: int, enabled: bool) -> dict[str, Any]:
+        if target_user_id == actor.id and not enabled:
+            raise ValueError("当前登录的管理员账号不可被禁用或强制下线")
+        with self.db.session() as db:
+            row = db.get(User, target_user_id)
+            if row is None:
+                raise ValueError("账号不存在")
+            row.enabled = bool(enabled)
+            row.updated_at = now_ts()
+            if not row.enabled:
+                self.security.revoke_all_user_sessions(db, row.id)
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="account.enable" if enabled else "account.disable",
+                target=row.username,
+            )
+            out = self._serialize_user(row, actor.id)
+
+        if not enabled:
+            self.presence.force_disconnect_user(target_user_id)
+        else:
+            self.presence.broadcast_metrics()
+        return out
+
+    # --- FR-11 聊天审计（只读、查询留痕） ---
+    def query_chat_audit(
+        self,
+        actor: AuthUser,
+        *,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        sender: str = "",
+        msg_type: str = "",
+        keyword: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 500))
+        with self.db.session() as db:
+            stmt = select(OfficeMessage).order_by(desc(OfficeMessage.created_at))
+            if start_ts is not None:
+                stmt = stmt.where(OfficeMessage.created_at >= start_ts)
+            if end_ts is not None:
+                stmt = stmt.where(OfficeMessage.created_at <= end_ts)
+            s_kw = sender.strip()
+            if s_kw:
+                stmt = stmt.where(OfficeMessage.sender_name.contains(s_kw))
+            if msg_type in {"text", "image", "emoji", "alert", "system"}:
+                stmt = stmt.where(OfficeMessage.msg_type == msg_type)
+            kw = keyword.strip()
+            if kw:
+                # FR-11 规则 1-2：关键词作用于文本及告警文字说明，系统提示不要求参与关键词匹配
+                stmt = stmt.where(
+                    OfficeMessage.msg_type.in_(("text", "alert", "emoji", "image")),
+                    OfficeMessage.content.contains(kw),
+                )
+            rows = db.scalars(stmt.limit(limit)).all()
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="chat_audit.query",
+                target="office_messages",
+                detail={
+                    "sender": s_kw,
+                    "msg_type": msg_type,
+                    "keyword": kw,
+                    "start_ts": start_ts,
+                    "end_ts": end_ts,
+                    "result_count": len(rows),
+                },
+            )
+        return [self.office.serialize_message(r) for r in rows]
+
+    # --- FR-12 大模型配置 ---
+    def get_llm_config(self) -> dict[str, Any]:
+        with self.db.read_session() as db:
+            cfg = db.get(LlmConfig, 1)
+            if cfg is None:
+                return {
+                    "api_base": "",
+                    "api_key_masked": "",
+                    "has_api_key": False,
+                    "model_name": "",
+                    "system_prompt": DEFAULT_SYSTEM_PROMPT,
+                    "updated_at": None,
+                    "updated_by": "",
+                }
+            plain_key = self.security.decrypt_secret(cfg.api_key_encrypted)
+            return {
+                "api_base": cfg.api_base,
+                "api_key_masked": self.security.mask_secret(plain_key),
+                "has_api_key": bool(plain_key),
+                "model_name": cfg.model_name,
+                "system_prompt": cfg.system_prompt or DEFAULT_SYSTEM_PROMPT,
+                "updated_at": cfg.updated_at,
+                "updated_by": cfg.updated_by,
+            }
+
+    def save_llm_config(
+        self,
+        actor: AuthUser,
+        *,
+        api_base: str,
+        api_key: str,
+        model_name: str,
+        system_prompt: str,
+    ) -> dict[str, Any]:
+        base_clean = api_base.strip()
+        model_clean = model_name.strip()
+        key_clean = api_key.strip()
+        prompt_clean = system_prompt.strip() or DEFAULT_SYSTEM_PROMPT
+        if not base_clean:
+            raise ValueError("大模型服务地址（api_base）不能为空")
+        if not model_clean:
+            raise ValueError("模型名称（model_name）不能为空")
+
+        with self.db.session() as db:
+            cfg = db.get(LlmConfig, 1)
+            if cfg is None:
+                if not key_clean:
+                    raise ValueError("首次配置必须填写 API Key")
+                cfg = LlmConfig(id=1)
+                db.add(cfg)
+            else:
+                if not key_clean and not cfg.api_key_encrypted:
+                    raise ValueError("首次配置必须填写 API Key")
+
+            cfg.api_base = base_clean
+            cfg.model_name = model_clean
+            cfg.system_prompt = prompt_clean
+            if key_clean:
+                cfg.api_key_encrypted = self.security.encrypt_secret(key_clean)
+            cfg.updated_at = now_ts()
+            cfg.updated_by = actor.username
+
+            # FR-12 规则 5：留痕中严禁记录明文密钥
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="llm_config.save",
+                target=model_clean,
+                detail={
+                    "api_base": base_clean,
+                    "model_name": model_clean,
+                    "key_updated": bool(key_clean),
+                },
+            )
+        return self.get_llm_config()
+
+    # --- FR-13 数据标注与模型版本 ---
+    def list_annotations(self) -> list[dict[str, Any]]:
+        with self.db.read_session() as db:
+            rows = db.execute(
+                select(AnnotationSample, ScreeningItem, ScreeningTask)
+                .join(ScreeningItem, AnnotationSample.screening_item_id == ScreeningItem.id)
+                .join(ScreeningTask, ScreeningItem.task_id == ScreeningTask.id)
+                .order_by(desc(AnnotationSample.created_at))
+            ).all()
+        out = []
+        for sample, item, task in rows:
+            out.append({
+                "id": sample.id,
+                "screening_item_id": sample.screening_item_id,
+                "label": sample.label,
+                "label_display": "嫌疑人（周sir）" if sample.label == "周sir" else "确认误报",
+                "bbox": json.loads(sample.bbox_json or "[]"),
+                "notes": sample.notes,
+                "annotator_name": sample.annotator_name,
+                "exported": sample.exported,
+                "created_at": sample.created_at,
+                "source_label": task.source_label,
+                "item_label": item.item_label,
+                "capture_url": f"/api/files/{item.capture_path}" if item.capture_path else "",
+                "annotated_url": f"/api/files/{item.annotated_path}" if item.annotated_path else "",
+            })
+        return out
+
+    def create_annotation(
+        self,
+        actor: AuthUser,
+        *,
+        screening_item_id: str,
+        label: str,
+        bbox: list[list[float]] | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        if label not in ("周sir", "false_positive"):
+            raise ValueError("标注类别仅支持「周sir」或「false_positive（误报）」")
+        with self.db.session() as db:
+            item = db.get(ScreeningItem, screening_item_id)
+            if item is None:
+                raise ValueError("筛查抓拍记录不存在")
+            if bbox is None and label == "周sir":
+                dets = json.loads(item.detections_json or "[]")
+                bbox_val = [d["bbox"] for d in dets if "bbox" in d]
+            else:
+                bbox_val = bbox or []
+            sample = AnnotationSample(
+                screening_item_id=item.id,
+                label=label,
+                bbox_json=json.dumps(bbox_val, ensure_ascii=False),
+                notes=notes.strip(),
+                annotator_id=actor.id,
+                annotator_name=actor.username,
+            )
+            db.add(sample)
+            db.flush()
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="annotation.create",
+                target=sample.id,
+                detail={"screening_item_id": item.id, "label": label},
+            )
+            return {
+                "id": sample.id,
+                "screening_item_id": sample.screening_item_id,
+                "label": sample.label,
+                "bbox": bbox_val,
+                "notes": sample.notes,
+                "exported": sample.exported,
+                "created_at": sample.created_at,
+            }
+
+    def export_training_dataset(self, actor: AuthUser) -> tuple[Path, int]:
+        """FR-13：导出 YOLO 训练集 ZIP；若无样本拒绝导出，绝不生成空训练集冒充成功。"""
+        with self.db.session() as db:
+            rows = db.execute(
+                select(AnnotationSample, ScreeningItem)
+                .join(ScreeningItem, AnnotationSample.screening_item_id == ScreeningItem.id)
+                .order_by(AnnotationSample.created_at.asc())
+            ).all()
+            if not rows:
+                raise ValueError("当前尚无已标注样本，无法导出训练集")
+
+            zip_name = f"yolo_dataset_{int(now_ts())}_{uuid4().hex[:6]}.zip"
+            zip_path = self.settings.exports_dir / zip_name
+            manifest = []
+
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("classes.txt", f"{self.settings.target_label}\n")
+                zf.writestr(
+                    "data.yaml",
+                    f"path: .\ntrain: images/train\nval: images/train\nnames:\n  0: {self.settings.target_label}\n",
+                )
+                for idx, (sample, item) in enumerate(rows, start=1):
+                    src_rel = item.capture_path or item.annotated_path
+                    src_file = (self.settings.data_dir / src_rel) if src_rel else None
+                    stem = f"sample_{idx:04d}_{sample.id[:6]}"
+                    img_w, img_h = 640, 480
+                    if src_file is not None and src_file.is_file():
+                        zf.write(src_file, arcname=f"images/train/{stem}.jpg")
+                        try:
+                            with Image.open(src_file) as im:
+                                img_w, img_h = im.size
+                        except Exception:
+                            pass
+                    lines = []
+                    if sample.label == "周sir":
+                        boxes = json.loads(sample.bbox_json or "[]")
+                        for box in boxes:
+                            if len(box) == 4:
+                                x1, y1, x2, y2 = [float(v) for v in box]
+                                cx = max(0.0, min(1.0, ((x1 + x2) / 2.0) / max(1, img_w)))
+                                cy = max(0.0, min(1.0, ((y1 + y2) / 2.0) / max(1, img_h)))
+                                bw = max(0.0, min(1.0, (x2 - x1) / max(1, img_w)))
+                                bh = max(0.0, min(1.0, (y2 - y1) / max(1, img_h)))
+                                lines.append(f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+                    # 误报样本写空标签文件（YOLO 标准负样本格式）
+                    zf.writestr(f"labels/train/{stem}.txt", "\n".join(lines) + ("\n" if lines else ""))
+                    manifest.append({
+                        "sample_id": sample.id,
+                        "screening_item_id": item.id,
+                        "stem": stem,
+                        "label": sample.label,
+                        "annotator": sample.annotator_name,
+                    })
+                    sample.exported = True
+                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="annotation.export",
+                target=zip_name,
+                detail={"sample_count": len(rows)},
+            )
+            return zip_path, len(rows)
+
+    def list_model_versions(self) -> list[dict[str, Any]]:
+        with self.db.read_session() as db:
+            rows = db.scalars(select(ModelVersion).order_by(ModelVersion.tier.asc(), ModelVersion.created_at.desc())).all()
+        out = []
+        for r in rows:
+            p = Path(r.file_path)
+            out.append({
+                "id": r.id,
+                "tier": r.tier,
+                "version_name": r.version_name,
+                "file_path": r.file_path,
+                "file_exists": p.is_file() and p.stat().st_size > 0,
+                "active_modes": [m.strip() for m in r.active_modes.split(",") if m.strip()],
+                "is_active": r.is_active,
+                "notes": r.notes,
+                "created_at": r.created_at,
+            })
+        return out
+
+    def register_model_version(
+        self,
+        actor: AuthUser,
+        *,
+        tier: str,
+        version_name: str,
+        file_path: str = "",
+        upload_bytes: bytes | None = None,
+        upload_filename: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        if tier not in ("YOLO11n", "YOLO11l"):
+            raise ValueError("权重档位仅支持 YOLO11n 或 YOLO11l")
+        vname = version_name.strip()
+        if not vname:
+            raise ValueError("版本标识不能为空")
+
+        if upload_bytes is not None:
+            if not upload_bytes:
+                raise ValueError("上传的权重文件为空")
+            safe = os.path.basename(upload_filename or f"{tier}_{uuid4().hex[:6]}.pt")
+            target_path = self.settings.weights_dir / f"{uuid4().hex[:8]}_{safe}"
+            target_path.write_bytes(upload_bytes)
+            resolved_path = str(target_path)
+        else:
+            p = Path(file_path.strip())
+            if not p.is_absolute():
+                p = (self.settings.data_dir.parent / p).resolve()
+            resolved_path = str(p)
+
+        with self.db.session() as db:
+            row = ModelVersion(
+                tier=tier,
+                version_name=vname,
+                file_path=resolved_path,
+                active_modes="",
+                is_active=False,
+                notes=notes.strip(),
+            )
+            db.add(row)
+            db.flush()
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="model_version.register",
+                target=vname,
+                detail={"tier": tier, "file_path": resolved_path},
+            )
+            p_check = Path(resolved_path)
+            return {
+                "id": row.id,
+                "tier": row.tier,
+                "version_name": row.version_name,
+                "file_path": row.file_path,
+                "file_exists": p_check.is_file() and p_check.stat().st_size > 0,
+                "active_modes": [],
+                "is_active": False,
+                "notes": row.notes,
+                "created_at": row.created_at,
+            }
+
+    def activate_model_version(
+        self,
+        actor: AuthUser,
+        version_id: str,
+        *,
+        modes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """FR-13：切换生效权重；指定文件不可用时拒绝切换并保持原权重。"""
+        with self.db.session() as db:
+            target = db.get(ModelVersion, version_id)
+            if target is None:
+                raise ValueError("模型版本不存在")
+            p = Path(target.file_path)
+            if not p.is_file() or p.stat().st_size == 0:
+                raise ValueError(f"权重文件不可用或不存在，拒绝切换：{target.file_path}")
+
+            if modes is None:
+                assigned_modes = (
+                    ["lan_camera", "flow"] if target.tier == "YOLO11n" else ["static_image", "video_file"]
+                )
+            else:
+                assigned_modes = [m for m in modes if m in VALID_MODES]
+                if not assigned_modes:
+                    raise ValueError("请至少指定一个有效生效模式")
+
+            # 移除其它版本中与本次冲突的模式绑定，同档位旧版本取消 is_active
+            others = db.scalars(select(ModelVersion).where(ModelVersion.id != target.id)).all()
+            for other in others:
+                cur_modes = [m.strip() for m in other.active_modes.split(",") if m.strip()]
+                remaining = [m for m in cur_modes if m not in assigned_modes]
+                other.active_modes = ",".join(remaining)
+                if other.tier == target.tier or not remaining:
+                    if other.tier == target.tier:
+                        other.is_active = False
+
+            target.active_modes = ",".join(assigned_modes)
+            target.is_active = True
+
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="model_version.activate",
+                target=target.version_name,
+                detail={"tier": target.tier, "modes": assigned_modes},
+            )
+
+        self.vision.invalidate_cache()
+        return self.vision.model_status_summary()
+
+    # --- 系统名称与图标动态配置 ---
+    def get_system_config(self) -> dict[str, Any]:
+        with self.db.read_session() as db:
+            cfg = db.get(SystemConfig, 1)
+            if cfg is None:
+                return {
+                    "system_name": "海关缉私嫌疑人筛查综合系统",
+                    "workbench_footer": "海关缉私嫌疑人筛查综合系统",
+                    "admin_footer": "合规管控",
+                    "icon_url": "",
+                }
+            icon_url = f"/api/files/{cfg.icon_path}" if cfg.icon_path and (self.settings.data_dir / cfg.icon_path).is_file() else ""
+            return {
+                "system_name": cfg.system_name,
+                "workbench_footer": cfg.workbench_footer,
+                "admin_footer": cfg.admin_footer,
+                "icon_url": icon_url,
+                "updated_at": cfg.updated_at,
+                "updated_by": cfg.updated_by,
+            }
+
+    def update_system_config(
+        self,
+        actor: AuthUser,
+        *,
+        system_name: str,
+        workbench_footer: str = "",
+        admin_footer: str = "",
+        icon_bytes: bytes | None = None,
+        icon_filename: str = "",
+    ) -> dict[str, Any]:
+        name_clean = system_name.strip()
+        if not name_clean:
+            raise ValueError("系统名称不能为空")
+        icon_rel = None
+        if icon_bytes is not None and len(icon_bytes) > 0:
+            VisionService.decode_image_bytes(icon_bytes)
+            ext = Path(os.path.basename(icon_filename or "icon.png")).suffix.lower()
+            if ext not in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
+                ext = ".png"
+            dest = self.settings.uploads_dir / f"sys_icon_{uuid4().hex[:8]}{ext}"
+            dest.write_bytes(icon_bytes)
+            icon_rel = str(dest.relative_to(self.settings.data_dir)).replace("\\", "/")
+
+        with self.db.session() as db:
+            cfg = db.get(SystemConfig, 1)
+            if cfg is None:
+                cfg = SystemConfig(id=1)
+                db.add(cfg)
+            cfg.system_name = name_clean
+            if workbench_footer.strip():
+                cfg.workbench_footer = workbench_footer.strip()
+            if admin_footer.strip():
+                cfg.admin_footer = admin_footer.strip()
+            if icon_rel is not None:
+                cfg.icon_path = icon_rel
+            cfg.updated_at = now_ts()
+            cfg.updated_by = actor.username
+            self.db.record_audit(
+                db,
+                actor_id=actor.id,
+                actor_name=actor.username,
+                action="system_config.update",
+                target=name_clean,
+            )
+        return self.get_system_config()
+
+    def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.db.read_session() as db:
+            rows = db.scalars(select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit)).all()
+        return [
+            {
+                "id": r.id,
+                "actor_name": r.actor_name,
+                "action": r.action,
+                "target": r.target,
+                "detail": json.loads(r.detail_json or "{}"),
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]

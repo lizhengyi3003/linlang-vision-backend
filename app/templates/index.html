@@ -1,0 +1,416 @@
+{% extends "base.html" %}
+{% block title %}工作台 - {{ sys_cfg.system_name }}{% endblock %}
+
+{% block content %}
+<div class="workbench-shell">
+  <aside class="sidebar-nav">
+    <div class="px-2 pb-2 mb-2 border-bottom border-secondary small text-uppercase text-info fw-semibold">工作台导航</div>
+    <nav class="nav flex-column" id="wbNav">
+      <a class="nav-link active" data-tab="home">首页</a>
+      <a class="nav-link" data-tab="screening">智能筛查</a>
+      <a class="nav-link" data-tab="flow">人流统计</a>
+      <a class="nav-link" data-tab="history">筛查历史</a>
+      <a class="nav-link" data-tab="office">缉私办通</a>
+      <a class="nav-link" data-tab="agent">缉私智能体</a>
+      <a class="nav-link" href="/big-screen">数智大屏 <span class="badge bg-info text-dark">实时</span></a>
+      {% if user.is_admin %}
+      <a class="nav-link" href="/admin/users">账号管理</a>
+      {% endif %}
+    </nav>
+  </aside>
+
+  <main class="main-workspace">
+    <!-- ==================== FR-02 首页 ==================== -->
+    <section id="tab-home" class="wb-section">
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+          <h4 class="fw-bold mb-1">工作台首页</h4>
+          <div class="text-muted small">当前登录账号：<strong>{{ user.username }}</strong>（{{ user.role_label }}）</div>
+        </div>
+        <button class="btn btn-outline-primary btn-sm" data-app-click="Workbench.loadHome" data-app-args="[]">刷新摘要</button>
+      </div>
+
+      <div class="row g-3 mb-4">
+        <div class="col-md-4 col-lg-3">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;screening&quot;]">
+            <div class="fw-bold text-primary mb-1">智能筛查</div>
+            <div class="small text-muted">静态图片批量 / 视频抽帧 / 局域网摄像头实时检测「周sir」</div>
+          </div>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;flow&quot;]">
+            <div class="fw-bold text-primary mb-1">人流统计</div>
+            <div class="small text-muted">YuNet 人脸在场人数 + MediaPipe 10/30/60 分钟去重人流量</div>
+          </div>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">
+            <div class="fw-bold text-primary mb-1">筛查历史</div>
+            <div class="small text-muted">只读回看四类任务与命中抓拍，支持一键推送缉私办通</div>
+          </div>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;office&quot;]">
+            <div class="fw-bold text-primary mb-1">缉私办通</div>
+            <div class="small text-muted">局域网内部 WebSocket 实时群聊与告警抓拍全员通报</div>
+          </div>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;agent&quot;]">
+            <div class="fw-bold text-primary mb-1">缉私智能体</div>
+            <div class="small text-muted">缉私领域文字问答与单图视觉语言大模型辅助研判</div>
+          </div>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <a href="/big-screen" class="text-decoration-none">
+            <div class="panel-card p-3 entry-card h-100">
+              <div class="fw-bold text-info mb-1">数智指挥大屏</div>
+              <div class="small text-muted">命中、四类任务、消息与在线态势实时大屏</div>
+            </div>
+          </a>
+        </div>
+        {% if user.is_admin %}
+        <div class="col-md-4 col-lg-3">
+          <a href="/admin/users" class="text-decoration-none">
+            <div class="panel-card p-3 entry-card h-100">
+              <div class="fw-bold text-warning-emphasis mb-1">账号管理</div>
+              <div class="small text-muted">管理员维护账号角色、启用禁用与强制下线</div>
+            </div>
+          </a>
+        </div>
+        <div class="col-md-4 col-lg-3">
+          <a href="/admin" class="text-decoration-none">
+            <div class="panel-card p-3 entry-card h-100">
+              <div class="fw-bold text-danger mb-1">合规管理端</div>
+              <div class="small text-muted">概览、聊天审计、大模型配置、数据标注与模型版本</div>
+            </div>
+          </a>
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="panel-card p-3">
+        <div class="d-flex justify-content-between align-items-center mb-3">
+          <h6 class="fw-bold mb-0">最近命中摘要</h6>
+          <button class="btn btn-link btn-sm p-0" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">查看全部筛查历史 →</button>
+        </div>
+        <div id="homeRecentHits" class="small text-muted">正在加载摘要...</div>
+      </div>
+    </section>
+
+    <!-- ==================== FR-03 智能筛查 ==================== -->
+    <section id="tab-screening" class="wb-section d-none">
+      <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+        <div>
+          <h4 class="fw-bold mb-1">智能筛查</h4>
+          <div class="small text-muted">目标类别：<strong>周sir</strong> · 同一帧仅运行当前模式生效权重档</div>
+        </div>
+        <div id="screeningModelBadge" class="badge bg-secondary fs-6 fw-normal px-3 py-2">模型状态检测中...</div>
+      </div>
+
+      <ul class="nav nav-pills mb-3" id="screeningModeTabs">
+        <li class="nav-item"><button class="nav-link active" data-mode="static_image">静态图片批量比对</button></li>
+        <li class="nav-item"><button class="nav-link" data-mode="video_file">动态视频抽帧比对</button></li>
+        <li class="nav-item"><button class="nav-link" data-mode="lan_camera">局域网摄像头实时比对</button></li>
+      </ul>
+
+      <div class="row g-3">
+        <div class="col-lg-7">
+          <div class="panel-card p-3 mb-3">
+            <!-- 静态图片控件 -->
+            <div id="modePanel-static_image" class="mode-panel">
+              <div id="staticDropzone" class="dropzone-box mb-3">
+                <div class="fw-semibold mb-1">点击选择或拖拽 jpg/png 图片至此</div>
+                <div class="small text-muted">仅支持 jpg / png，单张 ≤ 20MB，单次最多 20 张</div>
+                <input type="file" id="staticFileInput" class="d-none" accept=".jpg,.jpeg,.png,image/jpeg,image/png" multiple />
+              </div>
+              <div class="d-flex justify-content-between align-items-center">
+                <span id="staticFileSummary" class="small text-muted">尚未选择图片</span>
+                <div class="d-flex gap-2">
+                  <button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.clearStaticSelection" data-app-args="[]">清空选择</button>
+                  <button class="btn btn-primary btn-sm" id="btnRunStatic" data-app-click="Workbench.runStaticBatch" data-app-args="[]">开始批量比对</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 视频抽帧控件 -->
+            <div id="modePanel-video_file" class="mode-panel d-none">
+              <div class="input-group mb-2">
+                <input type="file" id="videoFileInput" class="form-control" accept="video/*,.mp4,.avi,.mov,.mkv" />
+                <button class="btn btn-primary" id="btnRunVideo" data-app-click="Workbench.runVideoScreening" data-app-args="[]">开始抽帧比对</button>
+              </div>
+              <div class="small text-muted">一次提交一个可解码视频，默认使用 YOLO11l 档逐帧检测并覆盖画面变化。</div>
+            </div>
+
+            <!-- 摄像头实时控件 -->
+            <div id="modePanel-lan_camera" class="mode-panel d-none">
+              <div class="input-group mb-2">
+                <span class="input-group-text">摄像头来源</span>
+                <input type="text" id="camSourceInput" class="form-control" placeholder="例如：0 或 rtsp://192.168.1.10/stream" />
+                <button class="btn btn-success" id="btnStartCam" data-app-click="Workbench.startCameraScreening" data-app-args="[]">开始实时比对</button>
+                <button class="btn btn-danger d-none" id="btnStopCam" data-app-click="Workbench.stopCameraScreening" data-app-args="[]">停止比对</button>
+              </div>
+              <div class="small text-muted">实时模式默认加载 YOLO11n 档；检出「周sir」立即形成命中抓拍并写入筛查历史。</div>
+            </div>
+          </div>
+
+          <div class="panel-card p-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="fw-semibold small">当前检测画面</span>
+              <span id="screeningPreviewCaption" class="small text-muted">等待开始比对</span>
+            </div>
+            <div class="preview-stage" id="screeningPreviewStage">
+              <span>检测区暂无画面</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="col-lg-5">
+          <div class="panel-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="fw-bold">检测结果列表</span>
+              <span class="badge bg-primary" id="screeningCountBadge">已检测 0 条</span>
+            </div>
+            <div id="screeningResultList" style="max-height: 520px; overflow-y: auto;" class="small text-muted">
+              暂无检测结果
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FR-04 人流统计 ==================== -->
+    <section id="tab-flow" class="wb-section d-none">
+      <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+        <div>
+          <h4 class="fw-bold mb-1">人流统计</h4>
+          <div class="small text-muted">YuNet 人脸框与 5 关键点（不建人脸底库） + MediaPipe 轨迹去重 + YOLO11n 嫌疑人告警</div>
+        </div>
+        <div class="d-flex gap-2">
+          <span id="flowYunetBadge" class="badge bg-secondary py-2 px-3">YuNet 状态检测中...</span>
+          <span id="flowYoloBadge" class="badge bg-secondary py-2 px-3">YOLO11 状态检测中...</span>
+        </div>
+      </div>
+
+      <div class="panel-card p-3 mb-3">
+        <div class="input-group">
+          <span class="input-group-text">摄像头来源</span>
+          <input type="text" id="flowCameraSource" class="form-control" placeholder="填写摄像头编号（如 0）或局域网流地址" />
+          <button class="btn btn-success" id="btnStartFlow" data-app-click="Workbench.startFlow" data-app-args="[]">开始统计</button>
+          <button class="btn btn-danger d-none" id="btnStopFlow" data-app-click="Workbench.stopFlow" data-app-args="[]">停止统计</button>
+        </div>
+      </div>
+
+      <div class="row g-3 mb-3">
+        <div class="col-6 col-md-3">
+          <div class="stat-tile"><div class="stat-label">当前在场人数（YuNet 人脸框）</div><div class="stat-value" id="flowPresent">0</div></div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="stat-tile success"><div class="stat-label">近 10 分钟人流量（去重人次）</div><div class="stat-value" id="flow10m">0</div></div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="stat-tile warning"><div class="stat-label">近 30 分钟人流量（去重人次）</div><div class="stat-value" id="flow30m">0</div></div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="stat-tile"><div class="stat-label">近 1 小时人流量（去重人次）</div><div class="stat-value" id="flow60m">0</div></div>
+        </div>
+      </div>
+
+      <div class="row g-3">
+        <div class="col-lg-7">
+          <div class="panel-card p-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="fw-semibold small">现场实时画面</span>
+              <span class="small text-muted" id="flowSessionStatus">未开始统计</span>
+            </div>
+            <div class="preview-stage" id="flowPreviewStage">
+              <span>请先填写摄像头来源并点击「开始统计」</span>
+            </div>
+          </div>
+        </div>
+        <div class="col-lg-5">
+          <div class="panel-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="fw-bold text-danger">本次嫌疑人告警</span>
+              <span class="badge bg-danger" id="flowAlertCount">0 次</span>
+            </div>
+            <div id="flowAlertList" style="max-height: 360px; overflow-y: auto;" class="small text-muted">
+              暂无「周sir」告警抓拍
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FR-05 筛查历史 ==================== -->
+    <section id="tab-history" class="wb-section d-none">
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+          <h4 class="fw-bold mb-1">筛查历史</h4>
+          <div class="small text-muted">历史记录只读，不可修改检测框与类别；支持将命中抓拍一键推送至缉私办通</div>
+        </div>
+      </div>
+
+      <div class="panel-card p-3 mb-3">
+        <div class="row g-2 align-items-end">
+          <div class="col-md-3">
+            <label class="form-label small mb-1">来源类型</label>
+            <select id="histTaskType" class="form-select form-select-sm">
+              <option value="">全部来源</option>
+              <option value="static_image">静态图片</option>
+              <option value="video_file">视频文件</option>
+              <option value="lan_camera">局域网摄像头实时</option>
+              <option value="camera_flow_alert">摄像头实时告警</option>
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small mb-1">命中状态</label>
+            <select id="histHitFilter" class="form-select form-select-sm">
+              <option value="">全部</option>
+              <option value="hit">仅命中</option>
+              <option value="miss">仅未命中</option>
+            </select>
+          </div>
+          <div class="col-md-4 d-flex gap-2">
+            <button class="btn btn-primary btn-sm" data-app-click="Workbench.loadHistory" data-app-args="[]">查询</button>
+            <button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.resetHistoryFilter" data-app-args="[]">重置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card p-3 mb-3">
+        <h6 class="fw-bold mb-2">抓拍与检测明细（只读）</h6>
+        <div class="table-responsive">
+          <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+              <tr>
+                <th>缩略画面</th>
+                <th>来源类型 / 任务源</th>
+                <th>结果</th>
+                <th>权重档</th>
+                <th>操作者</th>
+                <th>时间</th>
+                <th>推送办通状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="historyItemsBody">
+              <tr><td colspan="8" class="text-center text-muted py-3">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card p-3">
+        <h6 class="fw-bold mb-2">筛查任务总览（含无人命中任务）</h6>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-0 small">
+            <thead class="table-light">
+              <tr>
+                <th>任务类型</th>
+                <th>来源</th>
+                <th>操作者</th>
+                <th>权重版本</th>
+                <th>已检测 / 命中</th>
+                <th>状态</th>
+                <th>开始时间</th>
+              </tr>
+            </thead>
+            <tbody id="historyTasksBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FR-06 缉私办通 ==================== -->
+    <section id="tab-office" class="wb-section d-none">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <div>
+          <h4 class="fw-bold mb-1">缉私办通</h4>
+          <div class="small text-info-emphasis">仅局域网内已录入本系统的启用用户可见、可发言 · 消息留存用于合规审计</div>
+        </div>
+        <span id="officeWsBadge" class="badge bg-secondary">WebSocket 未连接</span>
+      </div>
+
+      <div class="row g-3">
+        <div class="col-md-3">
+          <div class="panel-card p-3 h-100">
+            <div class="fw-bold small mb-2">在线用户（<span id="officeOnlineCount">0</span>）</div>
+            <ul class="list-group list-group-flush small" id="officeOnlineList">
+              <li class="list-group-item text-muted">正在获取在线名单...</li>
+            </ul>
+          </div>
+        </div>
+        <div class="col-md-9">
+          <div class="panel-card p-3">
+            <div id="officeChatStream" class="chat-stream mb-3"></div>
+            <div class="d-flex flex-wrap gap-2 mb-2 align-items-center">
+              <div class="btn-group btn-group-sm" role="group" aria-label="表情">
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👍&quot;]">👍</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;🚨&quot;]">🚨</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;✅&quot;]">✅</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👀&quot;]">👀</button>
+                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;⚠️&quot;]">⚠️</button>
+              </div>
+              <label class="btn btn-outline-primary btn-sm mb-0">
+                发送图片
+                <input type="file" id="officeImageInput" class="d-none" accept="image/*" data-app-change="Workbench.sendOfficeImage" data-app-args="[]" data-app-element="true" />
+              </label>
+            </div>
+            <div class="input-group">
+              <input type="text" id="officeTextInput" class="form-control" placeholder="输入消息后按 Enter 发送（空文本不发送）" />
+              <button class="btn btn-primary" data-app-click="Workbench.sendOfficeText" data-app-args="[]">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FR-07 缉私智能体 ==================== -->
+    <section id="tab-agent" class="wb-section d-none">
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+          <h4 class="fw-bold mb-1">缉私智能体</h4>
+          <div class="small text-muted">支持缉私领域纯文字问答与「最多 1 张抓拍/嫌疑人照片 + 文字」图像辅助研判 · 结论须人工核验</div>
+        </div>
+        <button class="btn btn-outline-danger btn-sm" data-app-click="Workbench.clearAgentHistory" data-app-args="[]">清空会话</button>
+      </div>
+
+      <div class="panel-card p-3">
+        <div id="agentChatStream" class="chat-stream mb-3"></div>
+        <div class="mb-2 d-flex align-items-center gap-2">
+          <label class="btn btn-outline-secondary btn-sm mb-0">
+            附带研判图片（最多 1 张）
+            <input type="file" id="agentImageInput" class="d-none" accept="image/*" multiple data-app-change="Workbench.onAgentImageSelect" data-app-args="[]" data-app-element="true" />
+          </label>
+          <span id="agentImageLabel" class="small text-muted">未附带图片</span>
+          <button type="button" id="agentImageClear" class="btn btn-link btn-sm text-danger d-none p-0" data-app-click="Workbench.clearAgentImage" data-app-args="[]">移除</button>
+        </div>
+        <div class="input-group">
+          <textarea id="agentQuestionInput" class="form-control" rows="2" placeholder="输入缉私研判问题（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button class="btn btn-primary px-4" id="btnAskAgent" data-app-click="Workbench.askAgent" data-app-args="[]">发送</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 大图预览 Modal -->
+<div class="modal fade" id="imagePreviewModal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header py-2">
+        <h6 class="modal-title" id="imagePreviewTitle">抓拍预览</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body text-center bg-dark">
+        <img id="imagePreviewImg" src="" alt="抓拍大图" class="img-fluid" style="max-height: 75vh;" />
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script nonce="{{ csp_nonce }}" src="/static/js/workbench.js"></script>
+{% endblock %}

@@ -1,0 +1,40 @@
+{% extends "admin/base_admin.html" %}
+{% block title %}大模型配置 - {{ sys_cfg.system_name }}{% endblock %}
+
+{% block admin_content %}
+<div class="mb-3">
+  <h4 class="fw-bold mb-1">视觉语言大模型配置</h4>
+  <div class="small text-muted">保存后立即作用于「缉私智能体」新提问，无需重启服务 · 密钥掩码保护不明文回显</div>
+</div>
+
+<div class="panel-card p-4" style="max-width: 780px;">
+  <form id="llmConfigForm">
+    <div class="mb-3">
+      <label class="form-label small fw-semibold">服务地址（api_base）</label>
+      <input type="text" id="llmApiBase" class="form-control" placeholder="例如：https://api.openai.com/v1" required />
+    </div>
+    <div class="mb-3">
+      <label class="form-label small fw-semibold">API 密钥（api_key）</label>
+      <input type="password" id="llmApiKey" class="form-control" placeholder="留空表示保持当前密钥不变" autocomplete="new-password" />
+      <div class="form-text" id="llmKeyMaskHint">当前未配置密钥</div>
+    </div>
+    <div class="mb-3">
+      <label class="form-label small fw-semibold">模型名称（model_name）</label>
+      <input type="text" id="llmModelName" class="form-control" placeholder="例如：gpt-4o / qwen2.5-vl-72b-instruct" required />
+    </div>
+    <div class="mb-3">
+      <label class="form-label small fw-semibold">系统提示词（system_prompt）</label>
+      <textarea id="llmSystemPrompt" class="form-control" rows="5"></textarea>
+      <div class="form-text">系统提示词应保留缉私业务口径与「回答须人工核验、不替代认定」约束。</div>
+    </div>
+    <div class="d-flex justify-content-between align-items-center">
+      <span class="small text-muted" id="llmUpdatedHint"></span>
+      <button type="submit" class="btn btn-primary px-4">保存并立即生效</button>
+    </div>
+  </form>
+</div>
+{% endblock %}
+
+{% block admin_js %}
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.initLlmConfig());</script>
+{% endblock %}

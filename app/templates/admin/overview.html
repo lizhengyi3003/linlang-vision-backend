@@ -1,0 +1,70 @@
+{% extends "admin/base_admin.html" %}
+{% block title %}管理端概览 - {{ sys_cfg.system_name }}{% endblock %}
+
+{% block admin_content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <div>
+    <h4 class="fw-bold mb-1">合规管理端概览</h4>
+    <div class="small text-muted">
+      账号生命周期与系统配置在此集中管控 · 当前登录管理员：<strong>{{ user.username }}</strong> · 禁用账号将即时强制下线
+    </div>
+  </div>
+  <button class="btn btn-outline-primary btn-sm" data-app-click="AdminApp.loadOverview" data-app-args="[]">刷新统计</button>
+</div>
+
+<h6 class="fw-bold mb-2">账号统计</h6>
+<div class="row g-3 mb-4">
+  <div class="col-6 col-md"><div class="stat-tile"><div class="stat-label">账号总数</div><div class="stat-value" id="ovAccTotal">-</div></div></div>
+  <div class="col-6 col-md"><div class="stat-tile success"><div class="stat-label">启用中</div><div class="stat-value" id="ovAccEnabled">-</div></div></div>
+  <div class="col-6 col-md"><div class="stat-tile danger"><div class="stat-label">已禁用</div><div class="stat-value" id="ovAccDisabled">-</div></div></div>
+  <div class="col-6 col-md"><div class="stat-tile warning"><div class="stat-label">管理员</div><div class="stat-value" id="ovAccAdmin">-</div></div></div>
+  <div class="col-6 col-md"><div class="stat-tile"><div class="stat-label">普通关员</div><div class="stat-value" id="ovAccOfficer">-</div></div></div>
+</div>
+
+<h6 class="fw-bold mb-2">当前在线（按频道去重）</h6>
+<div class="row g-3 mb-4">
+  <div class="col-md-4"><div class="stat-tile"><div class="stat-label">缉私办通在线</div><div class="stat-value" id="ovOnOffice">0</div></div></div>
+  <div class="col-md-4"><div class="stat-tile success"><div class="stat-label">智能筛查在线</div><div class="stat-value" id="ovOnScreening">0</div></div></div>
+  <div class="col-md-4"><div class="stat-tile warning"><div class="stat-label">人流统计在线</div><div class="stat-value" id="ovOnFlow">0</div></div></div>
+</div>
+
+<h6 class="fw-bold mb-2">核心管控入口</h6>
+<div class="row g-3">
+  <div class="col-md-6 col-lg-3">
+    <a href="/admin/users" class="text-decoration-none">
+      <div class="panel-card p-3 entry-card h-100">
+        <div class="d-flex justify-content-between mb-1"><span class="fw-bold text-primary">用户管理</span><span class="badge bg-success">已开放</span></div>
+        <div class="small text-muted">筛选、新增账号与分配角色、重置密码、启用/禁用即时强制下线</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-md-6 col-lg-3">
+    <a href="/admin/chat-audit" class="text-decoration-none">
+      <div class="panel-card p-3 entry-card h-100">
+        <div class="d-flex justify-content-between mb-1"><span class="fw-bold text-primary">聊天审计</span><span class="badge bg-success">已开放</span></div>
+        <div class="small text-muted">只读按时间、发送人、类型与关键词检索办通消息，查询自动留痕</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-md-6 col-lg-3">
+    <a href="/admin/llm-config" class="text-decoration-none">
+      <div class="panel-card p-3 entry-card h-100">
+        <div class="d-flex justify-content-between mb-1"><span class="fw-bold text-primary">大模型配置</span><span class="badge bg-success">已开放</span></div>
+        <div class="small text-muted">在线维护 api_base、密钥（掩码）、模型名与系统提示词，即时生效</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-md-6 col-lg-3">
+    <a href="/big-screen?from=admin" class="text-decoration-none">
+      <div class="panel-card p-3 entry-card h-100">
+        <div class="d-flex justify-content-between mb-1"><span class="fw-bold text-primary">数智大屏</span><span class="badge bg-success">已开放</span></div>
+        <div class="small text-muted">与工作台共用同一套实时命中、四类任务、消息与在线指标</div>
+      </div>
+    </a>
+  </div>
+</div>
+{% endblock %}
+
+{% block admin_js %}
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.loadOverview());</script>
+{% endblock %}

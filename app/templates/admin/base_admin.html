@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}合规管理端 - {{ sys_cfg.system_name }}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/vendor/bootstrap.min.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+</head>
+<body>
+  <header class="topbar-customs py-2 px-3 d-flex align-items-center justify-content-between">
+    <div class="d-flex align-items-center gap-2">
+      {% if sys_cfg.icon_url %}
+      <img src="{{ sys_cfg.icon_url }}" alt="图标" class="brand-icon" />
+      {% endif %}
+      <span class="brand-title">{{ sys_cfg.system_name }}</span>
+      <span class="badge bg-warning text-dark">合规管理端 {{ admin_version }}</span>
+    </div>
+    <div class="d-flex align-items-center gap-3 small">
+      <span>当前管理员：<strong>{{ user.username }}</strong></span>
+      <span class="badge bg-danger">禁用账号将即时强制下线</span>
+      <a href="/" class="btn btn-sm btn-outline-light">返回工作台</a>
+      <button type="button" class="btn btn-sm btn-danger" data-app-click="AppUtils.doLogout" data-app-args="[]">退出登录</button>
+    </div>
+  </header>
+
+  <div class="workbench-shell">
+    <aside class="sidebar-nav">
+      <div class="px-2 pb-2 mb-2 border-bottom border-secondary small text-uppercase text-warning fw-semibold">合规管理导航</div>
+      <nav class="nav flex-column">
+        <a class="nav-link {% if active_nav == 'overview' %}active{% endif %}" href="/admin">管理端概览</a>
+        <a class="nav-link {% if active_nav == 'users' %}active{% endif %}" href="/admin/users">用户管理</a>
+        <a class="nav-link {% if active_nav == 'chat_audit' %}active{% endif %}" href="/admin/chat-audit">聊天审计</a>
+        <a class="nav-link {% if active_nav == 'llm_config' %}active{% endif %}" href="/admin/llm-config">大模型配置</a>
+        <a class="nav-link {% if active_nav == 'annotations' %}active{% endif %}" href="/admin/annotations">标注与模型版本</a>
+        <a class="nav-link" href="/big-screen?from=admin">数智大屏</a>
+        <a class="nav-link mt-3 border-top border-secondary pt-3" href="/">← 返回工作台</a>
+      </nav>
+    </aside>
+
+    <main class="main-workspace">
+      {% block admin_content %}{% endblock %}
+    </main>
+  </div>
+
+  <footer class="site-footer d-flex justify-content-between align-items-center">
+    <span>{{ sys_cfg.admin_footer }} · {{ admin_version }}</span>
+    <span>所有管理与审计查询操作均留痕审计</span>
+  </footer>
+
+  <script nonce="{{ csp_nonce }}">
+    window.APP_CONFIG = {
+      wsPort: {{ ws_port | default(8001) }},
+      wsTokenQueryEnabled: {{ 'true' if ws_token_query_enabled else 'false' }},
+      wsPublicBase: {{ (ws_public_base | tojson) if ws_public_base else 'null' }},
+      userId: {{ user.id }},
+      username: {{ user.username | tojson }},
+      role: {{ user.role | tojson }},
+      isAdmin: true
+    };
+  </script>
+  <script nonce="{{ csp_nonce }}" src="/static/vendor/bootstrap.bundle.min.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/base.js"></script>
+  <script nonce="{{ csp_nonce }}" src="/static/js/admin.js"></script>
+  {% block admin_js %}{% endblock %}
+</body>
+</html>

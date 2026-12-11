@@ -2,6 +2,10 @@
 
 FastAPI、SQLite、人脸和物体模型加载及 DeepSeek Harness（DSH）桥接。前端由独立仓库发布。后端 API 和私有的 `/_internal/health` 按既有部署配置提供服务。
 
+## 独立服务端 UI 应用
+
+本仓另含训练固定 `e7fc07c` 来源的 `app.py` + `app/`，提供 FastAPI/Jinja 页面与 Tornado WebSocket。它使用独立 data/workspace/venv 和新 DB，保留上述旧后端。入口为 `python app.py`，生产配置、两服务反代、nonce CSP、模型缺失边界和独立 `app-<SHA>-<run>-<attempt>` 制品合同见 [docs/framework.md](docs/framework.md)。旧35源码制品协议继续保留；源码/CI完成不等于生产已切换。
+
 ## 本地检查
 
 使用 Python 3.12 和 Node.js 24.19.0。以下命令可在 Ubuntu 24.04 的独立检出中复现 CI。Python 测试使用临时 SQLite 或模拟运行时，Node 测试覆盖 DSH 桥接和 provider 边界。GPU、模型权重和 DSH npm 安装由生产运行环境提供。
@@ -13,6 +17,7 @@ python -m pip install -r requirements-ci.txt
 bash -n scripts/run.sh
 APP_DATA_DIR="$(mktemp -d)" VISION_DEVICE=cpu python -m unittest discover -s tests -v
 node --test runtime/dsh/*.test.mjs
+node --test tests/test_app_public.mjs
 ```
 
 HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.12 venv 为准。依赖清单见 `requirements-vm.lock` 和 `runtime/dsh/package-lock.json`。全新环境单独创建 venv、安装与现场 GPU 运行时兼容的锁定依赖、在 `runtime/dsh` 运行 `npm ci`，按 `scripts/fetch_models.py --help` 取得清单内的模型，再从 `.env.example` 创建本地配置。仅在新建隔离数据目录、确认目标配置后，才可执行 `python -m backend.cli migrate` 初始化至该源码的迁移 head。现有生产实例由部署方维护，不能把本地初始化命令当作生产升级授权。`scripts/run.sh` 会先执行迁移；不得为了预检导入或运行候选配置、Alembic 或该脚本，以免隐式修改生产数据库。
