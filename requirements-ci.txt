@@ -1,6 +1,6 @@
 # Direct dependencies of the CPU-only checks. Runtime GPU pins live in requirements-vm.lock.
-alembic==1.17.2
-fastapi==0.165.0
+alembic==1.20.1
+fastapi==0.165.2
 httpx==0.29.0
 cryptography==46.0.3
 numpy==2.5.5
@@ -8,7 +8,7 @@ opencv-python-headless==5.1.0.95
 pillow==13.0.0
 python-dotenv==1.2.4
 python-multipart==0.0.34
-SQLAlchemy==2.0.45
+SQLAlchemy==2.1.10
 Jinja2==3.1.6
-tornado==6.5.4
-uvicorn==0.54.0
+tornado==6.6.2
+uvicorn==0.56.0
