@@ -348,7 +348,8 @@ class HealthTests(unittest.TestCase):
 
     def test_live_process_working_directory_and_pid_must_match(self):
         service = health.Service(deploy.ROOT)
-        fields = f"LoadState=loaded\nNeedDaemonReload=no\nActiveState=active\nMainPID=42\nWorkingDirectory={deploy.ROOT}/current"
+        fields = (f"LoadState=loaded\nNeedDaemonReload=no\nActiveState=active\nMainPID=42\n"
+                  f"WorkingDirectory={deploy.ROOT / 'current'}")
         with patch.object(health, "systemctl", return_value=fields) as show, \
              patch.object(Path, "readlink", return_value=deploy.ROOT / "releases" / SHA), \
              patch.object(health, "probe") as probe:
@@ -366,3 +367,35 @@ class HealthTests(unittest.TestCase):
              patch.object(health.time, "monotonic", side_effect=[10, 101]):
             with self.assertRaisesRegex(VerificationError, "readiness_timeout"):
                 service.wait(SHA)
+
+    def test_no_retry_after_remaining_readiness_budget_is_exhausted(self):
+        service = health.Service(deploy.ROOT)
+        clock = Mock(return_value=0)
+
+        def almost_out_of_time(_sha):
+            if clock.return_value:
+                self.fail("started another check after timeout")
+            clock.return_value = 89.5
+            raise OSError("not ready")
+
+        def advance(seconds):
+            clock.return_value += seconds
+
+        with patch.object(health.time, "monotonic", clock), patch.object(health.time, "sleep", advance), \
+             patch.object(service, "check", side_effect=almost_out_of_time) as check:
+            with self.assertRaisesRegex(VerificationError, "readiness_timeout"):
+                service.wait(SHA)
+            check.assert_called_once_with(SHA)
+            self.assertEqual(clock.return_value, 90)
+
+    def test_readiness_must_finish_before_deadline(self):
+        for elapsed in (89.5, 90, 91):
+            service = health.Service(deploy.ROOT)
+            clock = Mock(return_value=0)
+            with self.subTest(elapsed=elapsed), patch.object(health.time, "monotonic", clock), \
+                 patch.object(service, "check", side_effect=lambda _: setattr(clock, "return_value", elapsed)):
+                if elapsed < 90:
+                    service.wait(SHA)
+                else:
+                    with self.assertRaisesRegex(VerificationError, "readiness_timeout"):
+                        service.wait(SHA)

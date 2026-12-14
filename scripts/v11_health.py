@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from scripts.verify_release import require, strict_json
+from scripts.verify_release import VerificationError, require, strict_json
 
 UNIT = "class-vision-v11.service"
 HTTP = 18000
@@ -79,10 +79,17 @@ class Service:
 
     def wait(self, expected):
         deadline = time.monotonic() + 90
-        while True:
+        while time.monotonic() < deadline:
             try:
                 self.check(expected)
-                return
             except (OSError, http.client.HTTPException, ValueError, KeyError, subprocess.SubprocessError):
-                require(time.monotonic() < deadline, "readiness_timeout")
-                time.sleep(2)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(2, remaining))
+            else:
+                # Calls have their own timeouts. A late success cannot commit a release.
+                if time.monotonic() < deadline:
+                    return
+                break
+        raise VerificationError("readiness_timeout")
