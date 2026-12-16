@@ -117,14 +117,13 @@ test('all templates/scripts have nonce-compatible actions and no inline event ha
   }
 });
 
-test('server theme keeps the Linlang palette, responsive side navigation, and split login', () => {
+test('server theme preserves responsive navigation, readable focus, reduced motion, and split login', () => {
   const css = fs.readFileSync(path.join(root, 'app/static/css/base.css'), 'utf8');
   const login = fs.readFileSync(path.join(root, 'app/templates/login.html'), 'utf8');
-  for (const color of ['#0d141e', '#131e2c', '#172536', '#26374a', '#e8eef6', '#97aabc', '#59e3c0', '#ffbe73', '#ffa6ac']) {
-    assert.ok(css.toLowerCase().includes(color), 'missing theme color ' + color);
-  }
-  assert.match(css, /--bs-warning-text-emphasis:\s*var\(--customs-warning\);/);
-  assert.match(css, /--bs-info-text-emphasis:\s*#91d8f5;/);
+  assert.equal([...css.matchAll(/:root\s*\{/g)].length, 1, 'one consolidated theme');
+  assert.match(css, /:focus-visible\s*\{[^}]*outline:\s*2px/s);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.doesNotMatch(css, /animation:[^;]*\binfinite\b/);
   assert.match(css, /\.sidebar-nav\s*\{[^}]*width:\s*224px/s);
   assert.match(css, /@media\s*\(max-width:\s*920px\)[\s\S]*?\.sidebar-nav[\s\S]*?overflow-x:\s*auto/);
   assert.match(css, /\.sidebar-nav\s+\.nav\.flex-column[^}]*flex-direction:\s*row\s*!important/);
@@ -139,4 +138,30 @@ test('server theme keeps the Linlang palette, responsive side navigation, and sp
   assert.match(login, /<script nonce="\{\{ csp_nonce \}\}">/);
   assert.doesNotMatch(login, /\son[a-z]+\s*=/i);
   assert.doesNotMatch(login, /\sstyle\s*=/i);
+});
+
+test('visual icons resolve locally and reaction controls preserve their delegated emoji payloads', () => {
+  const templateRoot = path.join(root, 'app/templates');
+  const base = fs.readFileSync(path.join(templateRoot, 'base.html'), 'utf8');
+  const index = fs.readFileSync(path.join(templateRoot, 'index.html'), 'utf8');
+  const login = fs.readFileSync(path.join(templateRoot, 'login.html'), 'utf8');
+  const admin = fs.readFileSync(path.join(templateRoot, 'admin/base_admin.html'), 'utf8');
+  for (const [html, shared] of [[index, base], [login, base], [admin, admin]]) {
+    const symbols = new Set([...shared.matchAll(/<symbol id="([^"]+)"/g)].map(m => m[1]));
+    for (const match of html.matchAll(/<use href="([^"]+)"/g)) {
+      assert.ok(match[1].startsWith('#') && symbols.has(match[1].slice(1)), match[1]);
+    }
+  }
+  for (const tab of ['home', 'screening', 'flow', 'history', 'office', 'agent']) {
+    assert.ok(index.includes('type="button" class="nav-link' + (tab === 'home' ? ' active' : '') + '" data-tab="' + tab + '"'));
+  }
+  const seen = [];
+  const f = fixture();
+  f.window.Workbench = {sendOfficeEmoji: emoji => seen.push(emoji)};
+  for (const [action,args] of actions(index).filter(([name]) => name === 'Workbench.sendOfficeEmoji')) f.dispatch(action,args);
+  assert.deepEqual(seen, ['👍','🚨','✅','👀','⚠️']);
+  for (const tag of index.matchAll(/<button\b[^>]*class="btn reaction-button"[^>]*>/g)) {
+    assert.match(tag[0], /aria-label="[^"]+"/);
+  }
+  assert.doesNotMatch(base + admin, /btn-danger" data-app-click="AppUtils.doLogout"/);
 });

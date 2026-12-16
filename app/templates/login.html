@@ -11,7 +11,7 @@
         {% if sys_cfg.icon_url %}
         <img src="{{ sys_cfg.icon_url }}" alt="" class="login-brand-icon" />
         {% else %}
-        <span class="login-brand-mark" aria-hidden="true">临</span>
+        <span class="login-brand-mark" aria-hidden="true"><svg class="ui-icon" aria-hidden="true"><use href="#icon-harbor"></use></svg></span>
         {% endif %}
         <div class="login-brand-copy">
           <strong>{{ sys_cfg.system_name }}</strong>
@@ -32,7 +32,7 @@
     <section class="login-pane" aria-label="账号登录">
       <div class="login-card">
         <div class="login-heading">
-          <div class="login-icon" aria-hidden="true">L</div>
+          <div class="login-icon" aria-hidden="true"><svg class="ui-icon" aria-hidden="true"><use href="#icon-shield"></use></svg></div>
           <div class="login-eyebrow">SECURE ACCESS</div>
           <h2>欢迎登录</h2>
           <p class="login-subtitle">仅受邀且启用账号可登录</p>
