@@ -12,9 +12,12 @@ function fixture(config = {}, origin = 'https://vision.example.com') {
   const document = {
     addEventListener(name, fn) { listeners.set(name, fn); },
     getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { value: '', innerHTML: '', textContent: '' });
+      if (!elements.has(id)) elements.set(id, { value: '', innerHTML: '', textContent: '', hidden: false, appendChild() {} });
       return elements.get(id);
     },
+    createElement() { return { className: '', textContent: '', remove() {} }; },
+    body: { appendChild() {} },
+    querySelectorAll() { return []; },
   };
   const window = { APP_CONFIG: config, location: new URL(origin) };
   const context = vm.createContext({window, document, URL, URLSearchParams, console, setTimeout, clearTimeout});
@@ -102,6 +105,182 @@ test('generated workbench summary/history controls survive CSP with exact JSON a
   assert.ok(seen.some(a => a[0] === 'switchTab' && a[1] === 'history'));
   assert.ok(seen.some(a => a[0] === 'pushToOffice' && a[1] === 42));
 });
+
+function loadWorkbenchWith(apiFetch) {
+  const f = fixture();
+  f.window.AppUtils.apiFetch = apiFetch;
+  vm.runInContext(source('workbench.js'), f.context);
+  return f;
+}
+
+function historyItem(status = 'miss', id = 1) {
+  return {id, status, task_type: 'static_image', task_type_label: '静态图片', item_label: `item-${id}`};
+}
+
+test('history time filters send local second timestamps, including one-sided ranges', async () => {
+  const urls = [];
+  const f = loadWorkbenchWith(async url => {
+    urls.push(url);
+    return {items: [], tasks: []};
+  });
+  f.document.getElementById('histStartTime').value = '2026-12-18T09:05';
+  f.document.getElementById('histEndTime').value = '2026-12-19T17:40';
+  await f.window.Workbench.loadHistory();
+  let query = new URL(urls.at(-1), 'https://vision.example.com');
+  assert.equal(query.searchParams.get('start_ts'), String(Math.floor(new Date('2026-12-18T09:05').getTime() / 1000)));
+  assert.equal(query.searchParams.get('end_ts'), String(Math.floor(new Date('2026-12-19T17:40').getTime() / 1000)));
+
+  f.document.getElementById('histEndTime').value = '';
+  await f.window.Workbench.loadHistory();
+  query = new URL(urls.at(-1), 'https://vision.example.com');
+  assert.ok(query.searchParams.has('start_ts'));
+  assert.equal(query.searchParams.has('end_ts'), false);
+});
+
+test('history rejects invalid time ranges without replacing existing results', async () => {
+  const urls = [];
+  const f = loadWorkbenchWith(async url => { urls.push(url); return {items: [], tasks: []}; });
+  const itemsBody = f.document.getElementById('historyItemsBody');
+  itemsBody.innerHTML = '<tr><td>已有结果</td></tr>';
+  f.document.getElementById('histStartTime').value = '2026-12-20T10:00';
+  f.document.getElementById('histEndTime').value = '2026-12-20T09:00';
+  await f.window.Workbench.loadHistory();
+  assert.equal(urls.length, 0);
+  assert.equal(itemsBody.innerHTML, '<tr><td>已有结果</td></tr>');
+  assert.match(f.document.getElementById('historyLoadError').textContent, /开始时间不能晚于结束时间/);
+});
+
+test('reset history filters clears all controls and starts an unfiltered query', async () => {
+  const urls = [];
+  const f = loadWorkbenchWith(async url => { urls.push(url); return {items: [], tasks: []}; });
+  for (const [id, value] of [['histTaskType', 'video_file'], ['histHitFilter', 'hit'], ['histStartTime', '2026-12-18T09:05'], ['histEndTime', '2026-12-18T10:05']]) {
+    f.document.getElementById(id).value = value;
+  }
+  await f.window.Workbench.resetHistoryFilter();
+  assert.equal(f.document.getElementById('histTaskType').value, '');
+  assert.equal(f.document.getElementById('histHitFilter').value, '');
+  assert.equal(f.document.getElementById('histStartTime').value, '');
+  assert.equal(f.document.getElementById('histEndTime').value, '');
+  const query = new URL(urls.at(-1), 'https://vision.example.com');
+  assert.equal(query.search, '');
+});
+
+test('late history responses cannot replace a newer filter result', async () => {
+  const requests = [];
+  const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+  const first = f.window.Workbench.loadHistory();
+  f.document.getElementById('histTaskType').value = 'video_file';
+  const second = f.window.Workbench.loadHistory();
+  requests[1].resolve({items: [historyItem('miss', 2)], tasks: []});
+  await second;
+  requests[0].resolve({items: [historyItem('hit', 1)], tasks: []});
+  await first;
+  assert.match(f.document.getElementById('historyItemsBody').innerHTML, /item-2/);
+  assert.doesNotMatch(f.document.getElementById('historyItemsBody').innerHTML, /item-1/);
+});
+
+test('leaving history invalidates its response without clearing the page', async () => {
+  const requests = [];
+  const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+  const body = f.document.getElementById('historyItemsBody');
+  body.innerHTML = '<tr><td>保留的旧结果</td></tr>';
+  f.window.Workbench.switchTab('history');
+  f.window.Workbench.switchTab('home');
+  requests[0].resolve({items: [historyItem('hit', 9)], tasks: []});
+  await Promise.resolve();
+  assert.equal(body.innerHTML, '<tr><td>保留的旧结果</td></tr>');
+  requests[1].resolve({items: []});
+});
+
+test('history failures show retry guidance and preserve stale results', async () => {
+  const f = loadWorkbenchWith(async () => { throw new Error('服务暂时不可用'); });
+  const body = f.document.getElementById('historyItemsBody');
+  body.innerHTML = '<tr><td>可继续查看的旧结果</td></tr>';
+  await f.window.Workbench.loadHistory();
+  assert.equal(body.innerHTML, '<tr><td>可继续查看的旧结果</td></tr>');
+  assert.match(f.document.getElementById('historyLoadError').textContent, /旧结果/);
+  assert.match(f.document.getElementById('historyLoadError').textContent, /请点击“查询”重试/);
+});
+
+test('apiFetch preserves numeric HTTP status for auth and permission failures', async () => {
+  const f = fixture();
+  f.window.location = {
+    origin: 'https://vision.example.com',
+    protocol: 'https:',
+    hostname: 'vision.example.com',
+    href: 'https://vision.example.com/',
+  };
+  f.context.setTimeout = callback => { callback(); return 0; };
+  f.context.clearTimeout = () => {};
+  const response = status => ({
+    status,
+    ok: false,
+    headers: { get: () => 'application/json' },
+    async json() { return { detail: 'opaque server detail' }; },
+  });
+  f.context.fetch = async () => response(403);
+  await assert.rejects(f.window.AppUtils.apiFetch('/api/screening/history'), err => err.status === 403);
+  f.context.fetch = async () => response(401);
+  await assert.rejects(f.window.AppUtils.apiFetch('/api/screening/history'), err => err.status === 401);
+});
+
+test('current 401/403 history failures clear results while stale responses stay blocked', async () => {
+  for (const status of [401, 403]) {
+    const requests = [];
+    const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+    const body = f.document.getElementById('historyItemsBody');
+    const tasks = f.document.getElementById('historyTasksBody');
+    body.innerHTML = '<tr><td>账号A的旧结果</td></tr>';
+    tasks.innerHTML = '<tr><td>账号A的旧任务</td></tr>';
+    const first = f.window.Workbench.loadHistory();
+    f.document.getElementById('histTaskType').value = 'video_file';
+    const second = f.window.Workbench.loadHistory();
+    const error = new Error(`status-${status}`);
+    error.status = status;
+    requests[1].reject(error);
+    await second;
+    assert.match(body.innerHTML, /已清除当前结果/);
+    assert.match(tasks.innerHTML, /已清除当前结果/);
+    assert.match(f.document.getElementById('historyLoadError').textContent, status === 401 ? /重新登录/ : /无权/);
+    requests[0].resolve({items: [historyItem('hit', 99)], tasks: [{task_type_label: '旧任务'}]});
+    await first;
+    assert.doesNotMatch(body.innerHTML, /item-99/);
+    assert.doesNotMatch(tasks.innerHTML, /旧任务/);
+  }
+});
+
+test('stale history auth failures are ignored and cannot block the newer response', async () => {
+  for (const status of [401, 403]) {
+    const requests = [];
+    const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+    const body = f.document.getElementById('historyItemsBody');
+    const tasks = f.document.getElementById('historyTasksBody');
+    body.innerHTML = '<tr><td>private-old-item</td></tr>';
+    tasks.innerHTML = '<tr><td>private-old-task</td></tr>';
+    const first = f.window.Workbench.loadHistory();
+    f.document.getElementById('histTaskType').value = 'video_file';
+    const second = f.window.Workbench.loadHistory();
+    requests[0].reject(Object.assign(new Error('opaque detail'), {status}));
+    await first;
+    assert.match(body.innerHTML, /private-old-item/);
+    assert.match(tasks.innerHTML, /private-old-task/);
+    assert.equal(f.document.getElementById('historyLoadError').textContent, '');
+    requests[1].resolve({items: [historyItem('hit', 88)], tasks: [{task_type_label: 'private-late-task'}]});
+    await second;
+    assert.match(body.innerHTML, /item-88/);
+    assert.match(tasks.innerHTML, /private-late-task/);
+    assert.doesNotMatch(body.innerHTML, /private-old-item/);
+  }
+});
+
+test('unknown history item status is never presented as a miss', async () => {
+  const f = loadWorkbenchWith(async () => ({items: [historyItem('unknown', 3)], tasks: []}));
+  await f.window.Workbench.loadHistory();
+  const html = f.document.getElementById('historyItemsBody').innerHTML;
+  assert.match(html, /状态未知/);
+  assert.doesNotMatch(html, />未命中</);
+});
+
 test('all templates/scripts have nonce-compatible actions and no inline event handlers', () => {
   const templateRoot = path.join(root,'app/templates');
   const files = fs.readdirSync(templateRoot, {recursive:true}).filter(x => x.endsWith('.html'));

@@ -13,6 +13,7 @@ window.Workbench = (function () {
     wsScreening: null,
     wsFlow: null,
     wsOffice: null,
+    historyRequestSeq: 0,
   };
 
   async function init() {
@@ -70,6 +71,7 @@ window.Workbench = (function () {
   }
 
   function switchTab(tab) {
+    if (state.tab === "history" && tab !== "history") invalidateHistoryRequests();
     state.tab = tab;
     document.querySelectorAll("#wbNav .nav-link[data-tab]").forEach((el) => {
       el.classList.toggle("active", el.dataset.tab === tab);
@@ -411,20 +413,96 @@ window.Workbench = (function () {
   }
 
   // ==================== FR-05 筛查历史 ====================
-  async function loadHistory() {
+  function setHistoryError(message) {
+    const holder = document.getElementById("historyLoadError");
+    if (!holder) return;
+    holder.textContent = message || "";
+    holder.hidden = !message;
+  }
+
+  function clearHistoryResults() {
+    const itemsBody = document.getElementById("historyItemsBody");
+    const tasksBody = document.getElementById("historyTasksBody");
+    if (itemsBody) {
+      itemsBody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">历史结果不可用，已清除当前结果</td></tr>`;
+    }
+    if (tasksBody) {
+      tasksBody.innerHTML = `<tr><td colspan="7" class="text-center text-muted py-3">历史任务不可用，已清除当前结果</td></tr>`;
+    }
+  }
+
+  function getHistoryFilters() {
     const taskType = document.getElementById("histTaskType").value;
     const hitFilter = document.getElementById("histHitFilter").value;
-    const params = new URLSearchParams();
-    if (taskType) params.set("task_type", taskType);
-    if (hitFilter) params.set("hit_filter", hitFilter);
-    const data = await apiFetch(`/api/screening/history?${params.toString()}`);
+    const startValue = document.getElementById("histStartTime").value;
+    const endValue = document.getElementById("histEndTime").value;
+    const startDate = startValue ? new Date(startValue) : null;
+    const endDate = endValue ? new Date(endValue) : null;
+    const startTs = startValue && startDate && !Number.isNaN(startDate.getTime())
+      ? Math.floor(startDate.getTime() / 1000) : null;
+    const endTs = endValue && endDate && !Number.isNaN(endDate.getTime())
+      ? Math.floor(endDate.getTime() / 1000) : null;
+    return {
+      taskType,
+      hitFilter,
+      startValue,
+      endValue,
+      startTs,
+      endTs,
+      key: JSON.stringify([taskType, hitFilter, startValue, endValue]),
+      invalidStart: Boolean(startValue) && startTs === null,
+      invalidEnd: Boolean(endValue) && endTs === null,
+    };
+  }
 
-    const itemsBody = document.getElementById("historyItemsBody");
-    const items = data.items || [];
-    if (!items.length) {
-      itemsBody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">暂无匹配的筛查记录</td></tr>`;
-    } else {
-      itemsBody.innerHTML = items.map((it) => `
+  function invalidateHistoryRequests() {
+    state.historyRequestSeq += 1;
+  }
+
+  function isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart) {
+    return state.historyRequestSeq === requestSeq
+      && state.tab === tabAtStart
+      && getHistoryFilters().key === filterKey;
+  }
+
+  function renderHistoryItemStatus(status) {
+    if (status === "hit") return `<span class="badge bg-danger">命中 周sir</span>`;
+    if (status === "miss") return `<span class="badge bg-secondary">未命中</span>`;
+    if (status === "failed") return `<span class="badge bg-warning text-dark">失败</span>`;
+    return `<span class="badge bg-light text-dark border">状态未知</span>`;
+  }
+
+  async function loadHistory() {
+    const filters = getHistoryFilters();
+    invalidateHistoryRequests();
+    const requestSeq = state.historyRequestSeq;
+    const filterKey = filters.key;
+    const tabAtStart = state.tab;
+    if (filters.invalidStart || filters.invalidEnd) {
+      setHistoryError(filters.invalidStart ? "开始时间格式无效，请重新选择本地时间。" : "结束时间格式无效，请重新选择本地时间。");
+      return;
+    }
+    if (filters.startTs !== null && filters.endTs !== null && filters.startTs > filters.endTs) {
+      setHistoryError("开始时间不能晚于结束时间，请调整筛选范围后重试。");
+      return;
+    }
+    setHistoryError("");
+    const params = new URLSearchParams();
+    if (filters.taskType) params.set("task_type", filters.taskType);
+    if (filters.hitFilter) params.set("hit_filter", filters.hitFilter);
+    if (filters.startTs !== null) params.set("start_ts", String(filters.startTs));
+    if (filters.endTs !== null) params.set("end_ts", String(filters.endTs));
+
+    try {
+      const data = await apiFetch(`/api/screening/history?${params.toString()}`);
+      if (!isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart)) return;
+
+      const itemsBody = document.getElementById("historyItemsBody");
+      const items = data.items || [];
+      if (!items.length) {
+        itemsBody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">暂无匹配的筛查记录</td></tr>`;
+      } else {
+        itemsBody.innerHTML = items.map((it) => `
         <tr>
           <td>
             ${it.capture_missing
@@ -438,7 +516,7 @@ window.Workbench = (function () {
             <div class="text-muted">${escapeHtml(it.source_label || "")} / ${escapeHtml(it.item_label)}</div>
           </td>
           <td>
-            ${it.status === "hit" ? `<span class="badge bg-danger">命中 周sir</span>` : it.status === "failed" ? `<span class="badge bg-warning text-dark">失败</span>` : `<span class="badge bg-secondary">未命中</span>`}
+            ${renderHistoryItemStatus(it.status)}
           </td>
           <td>${escapeHtml(it.model_tier || "-")}</td>
           <td>${escapeHtml(it.operator_name || "-")}</td>
@@ -456,28 +534,43 @@ window.Workbench = (function () {
               : `<span class="text-muted">只读</span>`}
           </td>
         </tr>`).join("");
-    }
+      }
 
-    const tasksBody = document.getElementById("historyTasksBody");
-    const tasks = data.tasks || [];
-    tasksBody.innerHTML = tasks.length
-      ? tasks.map((t) => `
+      const tasksBody = document.getElementById("historyTasksBody");
+      const tasks = data.tasks || [];
+      tasksBody.innerHTML = tasks.length
+        ? tasks.map((t) => `
         <tr>
           <td>${escapeHtml(t.task_type_label)}</td>
           <td>${escapeHtml(t.source_label)}</td>
           <td>${escapeHtml(t.operator_name)}</td>
           <td>${escapeHtml(t.model_tier)} / ${escapeHtml(t.model_version)}</td>
           <td>${t.processed_items} / <strong class="${t.hit_count > 0 ? "text-danger" : ""}">${t.hit_count}</strong></td>
-          <td><span class="badge bg-light text-dark border">${escapeHtml(t.status)}</span></td>
+          <td><span class="badge bg-light text-dark border">${escapeHtml(t.status || "状态未知")}</span></td>
           <td>${fmtTime(t.started_at)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="7" class="text-center text-muted py-3">暂无任务记录</td></tr>`;
+        : `<tr><td colspan="7" class="text-center text-muted py-3">暂无任务记录</td></tr>`;
+    } catch (err) {
+      if (!isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart)) return;
+      if (err && (err.status === 401 || err.status === 403)) {
+        clearHistoryResults();
+        setHistoryError(err.status === 401
+          ? "登录状态已失效，历史结果已清除，请重新登录。"
+          : "当前账号无权查看筛查历史，历史结果已清除。"
+        );
+        return;
+      }
+      setHistoryError(`筛查历史加载失败：${err.message || "请求异常"}。已保留上次结果（旧结果），请点击“查询”重试。`);
+    }
   }
 
   function resetHistoryFilter() {
     document.getElementById("histTaskType").value = "";
     document.getElementById("histHitFilter").value = "";
-    loadHistory();
+    document.getElementById("histStartTime").value = "";
+    document.getElementById("histEndTime").value = "";
+    invalidateHistoryRequests();
+    return loadHistory();
   }
 
   async function pushToOffice(itemId) {
