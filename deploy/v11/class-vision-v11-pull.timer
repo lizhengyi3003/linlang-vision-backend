@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for a successful Class Vision v11 main push
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=2min
+AccuracySec=5s
+Unit=class-vision-v11-pull.service
+
+[Install]
+WantedBy=timers.target

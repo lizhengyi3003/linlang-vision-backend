@@ -6,6 +6,8 @@ FastAPI、SQLite、人脸和物体模型加载及 DeepSeek Harness（DSH）桥�
 
 本仓另含训练固定 `e7fc07c` 来源的 `app.py` + `app/`，提供 FastAPI/Jinja 页面与 Tornado WebSocket。它使用独立 data/workspace/venv 和新 DB，保留上述旧后端。入口为 `python app.py`，生产配置、两服务反代、nonce CSP、模型缺失边界和独立 `app-<SHA>-<run>-<attempt>` 制品合同见 [docs/framework.md](docs/framework.md)。旧35源码制品协议继续保留；源码/CI完成不等于生产已切换。
 
+v11 可在 Linux 主机上启用 [systemd 用户级自动发布与回滚](docs/v11-host-pull.md)。主机按当前 main 的成功 push 选取同一次 CI 的 app 制品。控制程序独立安装，默认不会随仓库提交运行。下文的旧后端发布限制继续适用于 `linlang-vision.service`。
+
 ## 本地检查
 
 使用 Python 3.12 和 Node.js 24.19.0。以下命令可在 Ubuntu 24.04 的独立检出中复现 CI。Python 测试使用临时 SQLite 或模拟运行时，Node 测试覆盖 DSH 桥接和 provider 边界。GPU、模型权重和 DSH npm 安装由生产运行环境提供。
@@ -36,7 +38,7 @@ HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.
 
 受信消费者须在制品之外固定已审 workflow blob，并从精确 attempt API 核实 `check`、`pack` 均在同一完整 attempt 成功；缺失或不合法的 `job.run_attempt` 必须拒绝。ZIP 字节摘要同时匹配受信 selection 与 GitHub artifact API 的 digest，manifest、tar checksum、PAX 和逐文件 Git blob 是不同层的一致性检查，不能仅靠同包内的自报值证明来源。完整协议见 [源码制品协议](docs/release-artifact-protocol.md)。
 
-**后端自动部署目前暂停，仓库 runner 已退出。** 当前 workflow 没有 self-hosted 部署 job，`check`、`pack` 成功也不会更新 HOME。不要按旧说明重注册 runner、手动重试旧部署 job 或直接执行部署脚本来恢复自动发布。
+**旧后端的自动部署目前暂停，仓库 runner 已退出。** 当前 workflow 没有 self-hosted 部署 job，`check`、`pack` 成功也不会更新 HOME。不要按旧说明重注册 runner、手动重试旧部署 job 或直接执行部署脚本来恢复自动发布。
 
 [纯核验库](docs/release-verifier.md) 与 [C1 I/O helper](docs/home-release-runtime.md) 已合入源码；这不表示它们已安装 HOME、已接入运行服务或已恢复自动部署。核验库与 helper 属于受信控制侧，须由应用候选之外批准的控制源码单独 pin 和安装，不能混入应用 tar 后自行更新信任根。应用归档按候选 Git tree 的白名单取完整集合；35 个应用文件只是当前基线快照，不是永久协议数量。
 

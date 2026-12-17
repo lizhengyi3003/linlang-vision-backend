@@ -1,0 +1,14 @@
+[Unit]
+Description=Check GitHub main and activate verified Class Vision v11 source
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/f202500309/class-vision-app/deploy-control
+ExecStart=/usr/bin/python3 -I -B /home/f202500309/class-vision-app/deploy-control/scripts/v11_deploy.py
+UMask=0077
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+StandardInput=null
+Restart=no
