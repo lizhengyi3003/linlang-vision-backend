@@ -4,17 +4,17 @@
 {% block content %}
 <div class="workbench-shell">
   <aside class="sidebar-nav">
-    <div class="px-2 pb-2 mb-2 border-bottom border-secondary small text-uppercase text-info fw-semibold">工作台导航</div>
+    <div class="sidebar-caption">工作台导航</div>
     <nav class="nav flex-column" id="wbNav">
-      <a class="nav-link active" data-tab="home">首页</a>
-      <a class="nav-link" data-tab="screening">智能筛查</a>
-      <a class="nav-link" data-tab="flow">人流统计</a>
-      <a class="nav-link" data-tab="history">筛查历史</a>
-      <a class="nav-link" data-tab="office">缉私办通</a>
-      <a class="nav-link" data-tab="agent">缉私智能体</a>
-      <a class="nav-link" href="/big-screen">数智大屏 <span class="badge bg-info text-dark">实时</span></a>
+      <button type="button" class="nav-link active" data-tab="home"><svg class="ui-icon" aria-hidden="true"><use href="#icon-home"></use></svg><span>首页</span></button>
+      <button type="button" class="nav-link" data-tab="screening"><svg class="ui-icon" aria-hidden="true"><use href="#icon-scan"></use></svg><span>智能筛查</span></button>
+      <button type="button" class="nav-link" data-tab="flow"><svg class="ui-icon" aria-hidden="true"><use href="#icon-flow"></use></svg><span>人流统计</span></button>
+      <button type="button" class="nav-link" data-tab="history"><svg class="ui-icon" aria-hidden="true"><use href="#icon-history"></use></svg><span>筛查历史</span></button>
+      <button type="button" class="nav-link" data-tab="office"><svg class="ui-icon" aria-hidden="true"><use href="#icon-message"></use></svg><span>缉私办通</span></button>
+      <button type="button" class="nav-link" data-tab="agent"><svg class="ui-icon" aria-hidden="true"><use href="#icon-bot"></use></svg><span>缉私智能体</span></button>
+      <a class="nav-link" href="/big-screen"><svg class="ui-icon" aria-hidden="true"><use href="#icon-display"></use></svg><span>数智大屏</span><span class="meta-chip meta-chip-live">实时</span></a>
       {% if user.is_admin %}
-      <a class="nav-link" href="/admin/users">账号管理</a>
+      <a class="nav-link" href="/admin/users"><svg class="ui-icon" aria-hidden="true"><use href="#icon-users"></use></svg><span>账号管理</span></a>
       {% endif %}
     </nav>
   </aside>
@@ -32,40 +32,40 @@
 
       <div class="row g-3 mb-4">
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;screening&quot;]">
-            <div class="fw-bold text-primary mb-1">智能筛查</div>
-            <div class="small text-muted">静态图片批量 / 视频抽帧 / 局域网摄像头实时检测「周sir」</div>
-          </div>
+          <button type="button" class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;screening&quot;]">
+            <span class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-scan"></use></svg></span><span class="entry-title">智能筛查</span></span>
+            <span class="entry-description">静态图片批量 / 视频抽帧 / 局域网摄像头实时检测「周sir」</span>
+          </button>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;flow&quot;]">
-            <div class="fw-bold text-primary mb-1">人流统计</div>
-            <div class="small text-muted">YuNet 人脸在场人数 + MediaPipe 10/30/60 分钟去重人流量</div>
-          </div>
+          <button type="button" class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;flow&quot;]">
+            <span class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-flow"></use></svg></span><span class="entry-title">人流统计</span></span>
+            <span class="entry-description">YuNet 人脸在场人数 + MediaPipe 10/30/60 分钟去重人流量</span>
+          </button>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">
-            <div class="fw-bold text-primary mb-1">筛查历史</div>
-            <div class="small text-muted">只读回看四类任务与命中抓拍，支持一键推送缉私办通</div>
-          </div>
+          <button type="button" class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;history&quot;]">
+            <span class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-history"></use></svg></span><span class="entry-title">筛查历史</span></span>
+            <span class="entry-description">只读回看四类任务与命中抓拍，支持一键推送缉私办通</span>
+          </button>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;office&quot;]">
-            <div class="fw-bold text-primary mb-1">缉私办通</div>
-            <div class="small text-muted">局域网内部 WebSocket 实时群聊与告警抓拍全员通报</div>
-          </div>
+          <button type="button" class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;office&quot;]">
+            <span class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-message"></use></svg></span><span class="entry-title">缉私办通</span></span>
+            <span class="entry-description">局域网内部 WebSocket 实时群聊与告警抓拍全员通报</span>
+          </button>
         </div>
         <div class="col-md-4 col-lg-3">
-          <div class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;agent&quot;]">
-            <div class="fw-bold text-primary mb-1">缉私智能体</div>
-            <div class="small text-muted">缉私领域文字问答与单图视觉语言大模型辅助研判</div>
-          </div>
+          <button type="button" class="panel-card p-3 entry-card h-100" data-app-click="Workbench.switchTab" data-app-args="[&quot;agent&quot;]">
+            <span class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-bot"></use></svg></span><span class="entry-title">缉私智能体</span></span>
+            <span class="entry-description">缉私领域文字问答与单图视觉语言大模型辅助研判</span>
+          </button>
         </div>
         <div class="col-md-4 col-lg-3">
           <a href="/big-screen" class="text-decoration-none">
             <div class="panel-card p-3 entry-card h-100">
-              <div class="fw-bold text-info mb-1">数智指挥大屏</div>
-              <div class="small text-muted">命中、四类任务、消息与在线态势实时大屏</div>
+              <div class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-display"></use></svg></span><span class="entry-title">数智指挥大屏</span></div>
+              <div class="entry-description">命中、四类任务、消息与在线态势实时大屏</div>
             </div>
           </a>
         </div>
@@ -73,16 +73,16 @@
         <div class="col-md-4 col-lg-3">
           <a href="/admin/users" class="text-decoration-none">
             <div class="panel-card p-3 entry-card h-100">
-              <div class="fw-bold text-warning-emphasis mb-1">账号管理</div>
-              <div class="small text-muted">管理员维护账号角色、启用禁用与强制下线</div>
+              <div class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-users"></use></svg></span><span class="entry-title">账号管理</span></div>
+              <div class="entry-description">管理员维护账号角色、启用禁用与强制下线</div>
             </div>
           </a>
         </div>
         <div class="col-md-4 col-lg-3">
           <a href="/admin" class="text-decoration-none">
             <div class="panel-card p-3 entry-card h-100">
-              <div class="fw-bold text-danger mb-1">合规管理端</div>
-              <div class="small text-muted">概览、聊天审计、大模型配置、数据标注与模型版本</div>
+              <div class="entry-head"><span class="entry-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-shield"></use></svg></span><span class="entry-title">合规管理端</span></div>
+              <div class="entry-description">概览、聊天审计、大模型配置、数据标注与模型版本</div>
             </div>
           </a>
         </div>
@@ -345,12 +345,12 @@
           <div class="panel-card p-3">
             <div id="officeChatStream" class="chat-stream mb-3"></div>
             <div class="d-flex flex-wrap gap-2 mb-2 align-items-center">
-              <div class="btn-group btn-group-sm" role="group" aria-label="表情">
-                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👍&quot;]">👍</button>
-                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;🚨&quot;]">🚨</button>
-                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;✅&quot;]">✅</button>
-                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👀&quot;]">👀</button>
-                <button type="button" class="btn btn-outline-secondary" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;⚠️&quot;]">⚠️</button>
+              <div class="office-reactions" role="group" aria-label="表情">
+                <button type="button" class="btn reaction-button" aria-label="发送点赞表情" title="👍" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👍&quot;]"><svg class="ui-icon" aria-hidden="true"><use href="#icon-thumb"></use></svg></button>
+                <button type="button" class="btn reaction-button" aria-label="发送警报表情" title="🚨" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;🚨&quot;]"><svg class="ui-icon" aria-hidden="true"><use href="#icon-alarm"></use></svg></button>
+                <button type="button" class="btn reaction-button" aria-label="发送确认表情" title="✅" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;✅&quot;]"><svg class="ui-icon" aria-hidden="true"><use href="#icon-check"></use></svg></button>
+                <button type="button" class="btn reaction-button" aria-label="发送关注表情" title="👀" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;👀&quot;]"><svg class="ui-icon" aria-hidden="true"><use href="#icon-eye"></use></svg></button>
+                <button type="button" class="btn reaction-button" aria-label="发送提醒表情" title="⚠️" data-app-click="Workbench.sendOfficeEmoji" data-app-args="[&quot;⚠️&quot;]"><svg class="ui-icon" aria-hidden="true"><use href="#icon-alert"></use></svg></button>
               </div>
               <label class="btn btn-outline-primary btn-sm mb-0">
                 发送图片
