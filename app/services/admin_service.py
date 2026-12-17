@@ -1,8 +1,12 @@
 """FR-09/10/11/12/13 合规管理端服务：用户管控、聊天审计、大模型配置、标注导出、模型版本与系统配置。"""
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
+import tempfile
+import warnings
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -370,69 +374,204 @@ class AdminService:
 
     def export_training_dataset(self, actor: AuthUser) -> tuple[Path, int]:
         """FR-13：导出 YOLO 训练集 ZIP；若无样本拒绝导出，绝不生成空训练集冒充成功。"""
-        with self.db.session() as db:
-            rows = db.execute(
-                select(AnnotationSample, ScreeningItem)
-                .join(ScreeningItem, AnnotationSample.screening_item_id == ScreeningItem.id)
-                .order_by(AnnotationSample.created_at.asc())
-            ).all()
-            if not rows:
-                raise ValueError("当前尚无已标注样本，无法导出训练集")
+        try:
+            self.settings.exports_dir.mkdir(parents=True, exist_ok=True)
+            data_root = Path(self.settings.data_dir).resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ValueError("训练数据或导出目录不可用") from None
+        temporary_zip: Path | None = None
+        published_zip: Path | None = None
 
-            zip_name = f"yolo_dataset_{int(now_ts())}_{uuid4().hex[:6]}.zip"
-            zip_path = self.settings.exports_dir / zip_name
-            manifest = []
+        def read_original_capture(item: ScreeningItem) -> tuple[bytes, int, int, str]:
+            relative = Path(item.capture_path or "")
+            if (not item.capture_path or relative.is_absolute()
+                    or any(part in ("", ".", "..") for part in relative.parts)):
+                raise ValueError("原始抓拍路径无效")
+            candidate = data_root.joinpath(relative)
+            current = data_root
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ValueError("原始抓拍不可用")
+            try:
+                source = candidate.resolve(strict=True)
+                try:
+                    source.relative_to(data_root)
+                except ValueError:
+                    raise ValueError("原始抓拍路径越界") from None
+                if not source.is_file():
+                    raise ValueError("原始抓拍不是普通文件")
+                raw = source.read_bytes()
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError("原始抓拍缺失或不可读取") from exc
 
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("classes.txt", f"{self.settings.target_label}\n")
-                zf.writestr(
-                    "data.yaml",
-                    f"path: .\ntrain: images/train\nval: images/train\nnames:\n  0: {self.settings.target_label}\n",
-                )
-                for idx, (sample, item) in enumerate(rows, start=1):
-                    src_rel = item.capture_path or item.annotated_path
-                    src_file = (self.settings.data_dir / src_rel) if src_rel else None
-                    stem = f"sample_{idx:04d}_{sample.id[:6]}"
-                    img_w, img_h = 640, 480
-                    if src_file is not None and src_file.is_file():
-                        zf.write(src_file, arcname=f"images/train/{stem}.jpg")
-                        try:
-                            with Image.open(src_file) as im:
-                                img_w, img_h = im.size
-                        except Exception:
-                            pass
-                    lines = []
-                    if sample.label == "周sir":
-                        boxes = json.loads(sample.bbox_json or "[]")
-                        for box in boxes:
-                            if len(box) == 4:
-                                x1, y1, x2, y2 = [float(v) for v in box]
-                                cx = max(0.0, min(1.0, ((x1 + x2) / 2.0) / max(1, img_w)))
-                                cy = max(0.0, min(1.0, ((y1 + y2) / 2.0) / max(1, img_h)))
-                                bw = max(0.0, min(1.0, (x2 - x1) / max(1, img_w)))
-                                bh = max(0.0, min(1.0, (y2 - y1) / max(1, img_h)))
-                                lines.append(f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
-                    # 误报样本写空标签文件（YOLO 标准负样本格式）
-                    zf.writestr(f"labels/train/{stem}.txt", "\n".join(lines) + ("\n" if lines else ""))
-                    manifest.append({
-                        "sample_id": sample.id,
-                        "screening_item_id": item.id,
-                        "stem": stem,
-                        "label": sample.label,
-                        "annotator": sample.annotator_name,
-                    })
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    with Image.open(io.BytesIO(raw)) as image:
+                        image_format = (image.format or "").upper()
+                        image.verify()
+                    with Image.open(io.BytesIO(raw)) as image:
+                        image.load()
+                        width, height = image.size
+            except Exception as exc:
+                raise ValueError("原始抓拍损坏或无法解码") from exc
+            if image_format not in {"JPEG", "PNG"} or width <= 0 or height <= 0:
+                raise ValueError("原始抓拍格式或尺寸无效")
+            return raw, width, height, "jpg" if image_format == "JPEG" else "png"
+
+        def label_text(sample: AnnotationSample, width: int, height: int) -> str:
+            if sample.label == "false_positive":
+                return ""
+            if sample.label != self.settings.target_label:
+                raise ValueError("标注类别无效")
+            try:
+                boxes = json.loads(sample.bbox_json or "[]")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("正样本框数据无法解析") from exc
+            if not isinstance(boxes, list) or not boxes:
+                raise ValueError("正样本至少需要一个有效框")
+
+            lines: list[str] = []
+            for box in boxes:
+                if not isinstance(box, (list, tuple)) or len(box) != 4:
+                    raise ValueError("正样本框格式无效")
+                if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in box):
+                    raise ValueError("正样本框坐标无效")
+                try:
+                    x1, y1, x2, y2 = (float(value) for value in box)
+                except (OverflowError, ValueError):
+                    raise ValueError("正样本框坐标无效") from None
+                if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+                    raise ValueError("正样本框坐标非有限数")
+                if x1 < 0 or y1 < 0 or x2 > width or y2 > height or x2 <= x1 or y2 <= y1:
+                    raise ValueError("正样本框越界或面积为零")
+
+                center_x = ((x1 + x2) / 2.0) / width
+                center_y = ((y1 + y2) / 2.0) / height
+                box_width = (x2 - x1) / width
+                box_height = (y2 - y1) / height
+                normalized = (center_x, center_y, box_width, box_height)
+                if (not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in normalized)
+                        or box_width <= 0.0 or box_height <= 0.0):
+                    raise ValueError("正样本框归一化无效")
+                serialized = [f"{value:.10f}" for value in normalized]
+                if any(not math.isfinite(float(value)) for value in serialized):
+                    raise ValueError("正样本框序列化失败")
+                if float(serialized[2]) <= 0.0 or float(serialized[3]) <= 0.0:
+                    raise ValueError("正样本框归一化面积过小")
+                lines.append("0 " + " ".join(serialized))
+            return "\n".join(lines) + "\n"
+
+        try:
+            with self.db.session() as db:
+                rows = db.execute(
+                    select(AnnotationSample, ScreeningItem)
+                    .join(ScreeningItem, AnnotationSample.screening_item_id == ScreeningItem.id)
+                    .order_by(AnnotationSample.created_at.asc())
+                ).all()
+                if not rows:
+                    raise ValueError("当前尚无已标注样本，无法导出训练集")
+
+                prepared: list[tuple[AnnotationSample, ScreeningItem, str, str, str]] = []
+                for index, (sample, item) in enumerate(rows, start=1):
+                    try:
+                        _, width, height, extension = read_original_capture(item)
+                        labels = label_text(sample, width, height)
+                    except ValueError as exc:
+                        raise ValueError(f"标注样本 {sample.id} 导出失败（{exc}）") from None
+                    stem = f"sample_{index:04d}_{sample.id[:6]}"
+                    prepared.append((sample, item, stem, extension, labels))
+
+                zip_name = f"yolo_dataset_{int(now_ts())}_{uuid4().hex[:12]}.zip"
+                zip_path = self.settings.exports_dir / zip_name
+                if zip_path.exists():
+                    raise ValueError("训练集导出文件名冲突，请重试")
+                try:
+                    descriptor, temp_name = tempfile.mkstemp(
+                        prefix=f".{zip_name}.", suffix=".tmp", dir=self.settings.exports_dir,
+                    )
+                except OSError:
+                    raise ValueError("无法创建训练集临时文件") from None
+                temporary_zip = Path(temp_name)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    raise ValueError("无法准备训练集临时文件") from None
+
+                manifest = []
+                try:
+                    with zipfile.ZipFile(temporary_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr("classes.txt", f"{self.settings.target_label}\n")
+                        archive.writestr(
+                            "data.yaml",
+                            "# This export contains training samples only. Supply independent validation samples under images/val before training.\n"
+                            f"path: .\ntrain: images/train\nval: images/val\nnames:\n  0: {self.settings.target_label}\n",
+                        )
+                        archive.writestr("images/val/", "")
+                        archive.writestr("labels/val/", "")
+                        for sample, item, stem, extension, expected_labels in prepared:
+                            try:
+                                raw, width, height, actual_extension = read_original_capture(item)
+                                actual_labels = label_text(sample, width, height)
+                                if (actual_extension != extension or actual_labels != expected_labels):
+                                    raise ValueError("原始抓拍或标注在导出期间发生变化")
+                            except ValueError as exc:
+                                raise ValueError(f"标注样本 {sample.id} 导出失败（{exc}）") from None
+                            try:
+                                archive.writestr(f"images/train/{stem}.{extension}", raw)
+                                archive.writestr(f"labels/train/{stem}.txt", expected_labels)
+                            except Exception:
+                                raise ValueError(f"标注样本 {sample.id} 导出失败（压缩写入失败）") from None
+                            manifest.append({
+                                "sample_id": sample.id,
+                                "screening_item_id": item.id,
+                                "stem": stem,
+                                "label": sample.label,
+                                "annotator": sample.annotator_name,
+                            })
+                        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                except ValueError:
+                    raise
+                except Exception:
+                    raise ValueError("训练集压缩失败，未完成导出") from None
+
+                try:
+                    os.replace(temporary_zip, zip_path)
+                except OSError:
+                    raise ValueError("训练集文件发布失败，未完成导出") from None
+                temporary_zip = None
+                published_zip = zip_path
+                for sample, _item, _stem, _extension, _labels in prepared:
                     sample.exported = True
-                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-
-            self.db.record_audit(
-                db,
-                actor_id=actor.id,
-                actor_name=actor.username,
-                action="annotation.export",
-                target=zip_name,
-                detail={"sample_count": len(rows)},
-            )
+                self.db.record_audit(
+                    db,
+                    actor_id=actor.id,
+                    actor_name=actor.username,
+                    action="annotation.export",
+                    target=zip_name,
+                    detail={"sample_count": len(rows)},
+                )
             return zip_path, len(rows)
+        except BaseException as exc:
+            cleanup_failed = False
+            for unfinished in (temporary_zip, published_zip):
+                if unfinished is not None:
+                    try:
+                        unfinished.unlink(missing_ok=True)
+                    except OSError:
+                        cleanup_failed = True
+            if cleanup_failed:
+                raise RuntimeError("导出失败，且未完成文件清理失败") from exc
+            if isinstance(exc, (ValueError, OSError)):
+                message = str(exc)
+                if message.startswith("当前尚无已标注样本") or message.startswith("标注样本 "):
+                    if isinstance(exc, ValueError):
+                        raise
+                raise ValueError("训练集导出失败，未完成导出") from None
+            raise
 
     def list_model_versions(self) -> list[dict[str, Any]]:
         with self.db.read_session() as db:
