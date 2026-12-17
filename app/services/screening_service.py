@@ -16,7 +16,7 @@ from sqlalchemy import and_, desc, func, or_, select
 
 from app.config import AppSettings
 from app.models.database import DatabaseManager
-from app.models.entities import ScreeningItem, ScreeningTask, now_ts
+from app.models.entities import FlowSession, ScreeningItem, ScreeningTask, now_ts
 from app.services.office_service import OfficeService
 from app.services.presence_service import PresenceHub
 from app.services.security_service import AuthUser
@@ -627,9 +627,25 @@ class ScreeningService:
                     ScreeningTask.status == "stopped",
                     ~any_items,
                 )
-                # FlowSession stores "stopped" for both user stops and read/inference failures.
-                # It has no persisted outcome that can distinguish those cases, so never infer a task miss.
-                t_stmt = t_stmt.where(common_success, or_(completed_file_miss, clean_camera_stop))
+                clean_flow_session = (
+                    select(FlowSession.id)
+                    .where(
+                        FlowSession.task_id == ScreeningTask.id,
+                        FlowSession.status == "stopped",
+                        FlowSession.ended_at == ScreeningTask.ended_at,
+                        FlowSession.alert_count == 0,
+                    )
+                    .correlate(ScreeningTask)
+                    .exists()
+                )
+                completed_flow_miss = and_(
+                    ScreeningTask.task_type == "camera_flow_alert",
+                    ScreeningTask.status == "completed",
+                    clean_flow_session,
+                    ~any_items,
+                )
+                # Legacy stopped/stopped flows do not prove a normal completion.
+                t_stmt = t_stmt.where(common_success, or_(completed_file_miss, clean_camera_stop, completed_flow_miss))
             tasks = db.scalars(t_stmt.limit(limit)).all()
 
             # 抓拍/结果明细列表
