@@ -41,7 +41,9 @@
     if (resp.status === 401) {
       showToast("会话已失效或账号已禁用，请重新登录", "warning");
       setTimeout(() => { window.location.href = "/login"; }, 600);
-      throw new Error("未登录或会话已失效");
+      const error = new Error("未登录或会话已失效");
+      error.status = resp.status;
+      throw error;
     }
     const contentType = resp.headers.get("content-type") || "";
     if (!resp.ok) {
@@ -52,7 +54,9 @@
           detail = data.detail || detail;
         } catch (_) {}
       }
-      throw new Error(detail);
+      const error = new Error(detail);
+      error.status = resp.status;
+      throw error;
     }
     if (contentType.includes("application/json")) {
       return await resp.json();

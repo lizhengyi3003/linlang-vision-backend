@@ -12,9 +12,11 @@ function fixture(config = {}, origin = 'https://vision.example.com') {
   const document = {
     addEventListener(name, fn) { listeners.set(name, fn); },
     getElementById(id) {
-      if (!elements.has(id)) elements.set(id, { value: '', innerHTML: '', textContent: '', hidden: false });
+      if (!elements.has(id)) elements.set(id, { value: '', innerHTML: '', textContent: '', hidden: false, appendChild() {} });
       return elements.get(id);
     },
+    createElement() { return { className: '', textContent: '', remove() {} }; },
+    body: { appendChild() {} },
     querySelectorAll() { return []; },
   };
   const window = { APP_CONFIG: config, location: new URL(origin) };
@@ -196,7 +198,79 @@ test('history failures show retry guidance and preserve stale results', async ()
   body.innerHTML = '<tr><td>可继续查看的旧结果</td></tr>';
   await f.window.Workbench.loadHistory();
   assert.equal(body.innerHTML, '<tr><td>可继续查看的旧结果</td></tr>');
+  assert.match(f.document.getElementById('historyLoadError').textContent, /旧结果/);
   assert.match(f.document.getElementById('historyLoadError').textContent, /请点击“查询”重试/);
+});
+
+test('apiFetch preserves numeric HTTP status for auth and permission failures', async () => {
+  const f = fixture();
+  f.window.location = {
+    origin: 'https://vision.example.com',
+    protocol: 'https:',
+    hostname: 'vision.example.com',
+    href: 'https://vision.example.com/',
+  };
+  f.context.setTimeout = callback => { callback(); return 0; };
+  f.context.clearTimeout = () => {};
+  const response = status => ({
+    status,
+    ok: false,
+    headers: { get: () => 'application/json' },
+    async json() { return { detail: 'opaque server detail' }; },
+  });
+  f.context.fetch = async () => response(403);
+  await assert.rejects(f.window.AppUtils.apiFetch('/api/screening/history'), err => err.status === 403);
+  f.context.fetch = async () => response(401);
+  await assert.rejects(f.window.AppUtils.apiFetch('/api/screening/history'), err => err.status === 401);
+});
+
+test('current 401/403 history failures clear results while stale responses stay blocked', async () => {
+  for (const status of [401, 403]) {
+    const requests = [];
+    const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+    const body = f.document.getElementById('historyItemsBody');
+    const tasks = f.document.getElementById('historyTasksBody');
+    body.innerHTML = '<tr><td>账号A的旧结果</td></tr>';
+    tasks.innerHTML = '<tr><td>账号A的旧任务</td></tr>';
+    const first = f.window.Workbench.loadHistory();
+    f.document.getElementById('histTaskType').value = 'video_file';
+    const second = f.window.Workbench.loadHistory();
+    const error = new Error(`status-${status}`);
+    error.status = status;
+    requests[1].reject(error);
+    await second;
+    assert.match(body.innerHTML, /已清除当前结果/);
+    assert.match(tasks.innerHTML, /已清除当前结果/);
+    assert.match(f.document.getElementById('historyLoadError').textContent, status === 401 ? /重新登录/ : /无权/);
+    requests[0].resolve({items: [historyItem('hit', 99)], tasks: [{task_type_label: '旧任务'}]});
+    await first;
+    assert.doesNotMatch(body.innerHTML, /item-99/);
+    assert.doesNotMatch(tasks.innerHTML, /旧任务/);
+  }
+});
+
+test('stale history auth failures are ignored and cannot block the newer response', async () => {
+  for (const status of [401, 403]) {
+    const requests = [];
+    const f = loadWorkbenchWith(url => new Promise((resolve, reject) => requests.push({url, resolve, reject})));
+    const body = f.document.getElementById('historyItemsBody');
+    const tasks = f.document.getElementById('historyTasksBody');
+    body.innerHTML = '<tr><td>private-old-item</td></tr>';
+    tasks.innerHTML = '<tr><td>private-old-task</td></tr>';
+    const first = f.window.Workbench.loadHistory();
+    f.document.getElementById('histTaskType').value = 'video_file';
+    const second = f.window.Workbench.loadHistory();
+    requests[0].reject(Object.assign(new Error('opaque detail'), {status}));
+    await first;
+    assert.match(body.innerHTML, /private-old-item/);
+    assert.match(tasks.innerHTML, /private-old-task/);
+    assert.equal(f.document.getElementById('historyLoadError').textContent, '');
+    requests[1].resolve({items: [historyItem('hit', 88)], tasks: [{task_type_label: 'private-late-task'}]});
+    await second;
+    assert.match(body.innerHTML, /item-88/);
+    assert.match(tasks.innerHTML, /private-late-task/);
+    assert.doesNotMatch(body.innerHTML, /private-old-item/);
+  }
 });
 
 test('unknown history item status is never presented as a miss', async () => {

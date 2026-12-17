@@ -420,6 +420,17 @@ window.Workbench = (function () {
     holder.hidden = !message;
   }
 
+  function clearHistoryResults() {
+    const itemsBody = document.getElementById("historyItemsBody");
+    const tasksBody = document.getElementById("historyTasksBody");
+    if (itemsBody) {
+      itemsBody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">历史结果不可用，已清除当前结果</td></tr>`;
+    }
+    if (tasksBody) {
+      tasksBody.innerHTML = `<tr><td colspan="7" class="text-center text-muted py-3">历史任务不可用，已清除当前结果</td></tr>`;
+    }
+  }
+
   function getHistoryFilters() {
     const taskType = document.getElementById("histTaskType").value;
     const hitFilter = document.getElementById("histHitFilter").value;
@@ -541,7 +552,15 @@ window.Workbench = (function () {
         : `<tr><td colspan="7" class="text-center text-muted py-3">暂无任务记录</td></tr>`;
     } catch (err) {
       if (!isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart)) return;
-      setHistoryError(`筛查历史加载失败：${err.message || "请求异常"}。请点击“查询”重试。`);
+      if (err && (err.status === 401 || err.status === 403)) {
+        clearHistoryResults();
+        setHistoryError(err.status === 401
+          ? "登录状态已失效，历史结果已清除，请重新登录。"
+          : "当前账号无权查看筛查历史，历史结果已清除。"
+        );
+        return;
+      }
+      setHistoryError(`筛查历史加载失败：${err.message || "请求异常"}。已保留上次结果（旧结果），请点击“查询”重试。`);
     }
   }
 
