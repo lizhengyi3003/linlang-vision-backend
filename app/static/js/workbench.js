@@ -494,7 +494,8 @@ window.Workbench = (function () {
     if (filters.endTs !== null) params.set("end_ts", String(filters.endTs));
 
     try {
-      const data = await apiFetch(`/api/screening/history?${params.toString()}`);
+      const data = await apiFetch(`/api/screening/history?${params.toString()}`, {},
+        () => isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart));
       if (!isCurrentHistoryRequest(requestSeq, filterKey, tabAtStart)) return;
 
       const itemsBody = document.getElementById("historyItemsBody");

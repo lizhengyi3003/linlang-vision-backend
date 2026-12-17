@@ -33,14 +33,18 @@
     setTimeout(() => el.remove(), 4200);
   }
 
-  async function apiFetch(url, options = {}) {
+  async function apiFetch(url, options = {}, isCurrentRequest = () => true) {
     const resp = await fetch(url, {
       credentials: "same-origin",
       ...options,
     });
     if (resp.status === 401) {
-      showToast("会话已失效或账号已禁用，请重新登录", "warning");
-      setTimeout(() => { window.location.href = "/login"; }, 600);
+      // Scoped readers must guard global effects as well as their DOM writes.
+      // Recheck when the timer runs: another query may have succeeded meanwhile.
+      if (isCurrentRequest()) {
+        showToast("会话已失效或账号已禁用，请重新登录", "warning");
+        setTimeout(() => { if (isCurrentRequest()) window.location.href = "/login"; }, 600);
+      }
       const error = new Error("未登录或会话已失效");
       error.status = resp.status;
       throw error;

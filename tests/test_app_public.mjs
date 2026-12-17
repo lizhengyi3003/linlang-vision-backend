@@ -281,6 +281,144 @@ test('unknown history item status is never presented as a miss', async () => {
   assert.doesNotMatch(html, />未命中</);
 });
 
+function historyTransportFixture() {
+  const f = fixture();
+  const requests = [], timers = new Map(), toasts = [];
+  let timerId = 0;
+  f.window.location = {href: '/workbench'};
+  f.document.getElementById('globalToastBox').appendChild = element => toasts.push(element.textContent);
+  f.context.fetch = (url, options) => new Promise((resolve, reject) => requests.push({url, options, resolve, reject}));
+  f.context.setTimeout = (callback, ms) => {
+    const id = ++timerId;
+    timers.set(id, {callback, ms});
+    return id;
+  };
+  f.context.clearTimeout = id => timers.delete(id);
+  vm.runInContext(source('workbench.js'), f.context);
+  const respond = (index, status, body) => requests[index].resolve(Response.json(body, {status}));
+  const flush = ms => {
+    for (const [id, timer] of [...timers]) {
+      if (timer.ms === ms) {
+        timers.delete(id);
+        timer.callback();
+      }
+    }
+  };
+  return {...f, requests, timers, toasts, respond, flush};
+}
+
+test('real history transport ignores late 401/403/500 after a newer success', async () => {
+  for (const status of [401, 403, 500]) {
+    const f = historyTransportFixture();
+    const first = f.window.Workbench.loadHistory();
+    f.document.getElementById('histTaskType').value = 'video_file';
+    const second = f.window.Workbench.loadHistory();
+    f.respond(1, 200, {items: [historyItem('hit', 88)], tasks: [{task_type_label: 'current-task'}]});
+    await second;
+    const items = f.document.getElementById('historyItemsBody').innerHTML;
+    const tasks = f.document.getElementById('historyTasksBody').innerHTML;
+    f.respond(0, status, {detail: 'synthetic late failure'});
+    await first;
+    f.flush(600);
+    assert.equal(f.window.location.href, '/workbench');
+    assert.deepEqual(f.toasts, []);
+    assert.equal(f.document.getElementById('historyLoadError').textContent, '');
+    assert.equal(f.document.getElementById('historyItemsBody').innerHTML, items);
+    assert.equal(f.document.getElementById('historyTasksBody').innerHTML, tasks);
+    assert.match(items, /item-88/);
+    assert.match(tasks, /current-task/);
+    assert.deepEqual(Object.keys(f.requests[0].options), ['credentials']);
+    assert.equal(f.requests[0].options.credentials, 'same-origin');
+  }
+});
+
+test('real history transport keeps current 401 clearing and login fallback', async () => {
+  const f = historyTransportFixture();
+  f.document.getElementById('historyItemsBody').innerHTML = 'private-items';
+  f.document.getElementById('historyTasksBody').innerHTML = 'private-tasks';
+  const pending = f.window.Workbench.loadHistory();
+  f.respond(0, 401, {detail: 'session expired'});
+  await pending;
+  assert.doesNotMatch(f.document.getElementById('historyItemsBody').innerHTML, /private-items/);
+  assert.doesNotMatch(f.document.getElementById('historyTasksBody').innerHTML, /private-tasks/);
+  assert.match(f.document.getElementById('historyLoadError').textContent, /已清除.*重新登录/);
+  assert.equal(f.toasts.length, 1);
+  assert.equal(f.window.location.href, '/workbench');
+  f.flush(600);
+  assert.equal(f.window.location.href, '/login');
+});
+
+test('real history transport keeps current 403 private clearing and 500 stale guidance', async () => {
+  for (const status of [403, 500]) {
+    const f = historyTransportFixture();
+    f.document.getElementById('historyItemsBody').innerHTML = 'private-items';
+    f.document.getElementById('historyTasksBody').innerHTML = 'private-tasks';
+    const pending = f.window.Workbench.loadHistory();
+    f.respond(0, status, {detail: 'synthetic current failure'});
+    await pending;
+    f.flush(600);
+    assert.equal(f.window.location.href, '/workbench');
+    const error = f.document.getElementById('historyLoadError').textContent;
+    if (status === 403) {
+      assert.doesNotMatch(f.document.getElementById('historyItemsBody').innerHTML, /private-items/);
+      assert.doesNotMatch(f.document.getElementById('historyTasksBody').innerHTML, /private-tasks/);
+      assert.match(error, /无权.*已清除/);
+    } else {
+      assert.equal(f.document.getElementById('historyItemsBody').innerHTML, 'private-items');
+      assert.equal(f.document.getElementById('historyTasksBody').innerHTML, 'private-tasks');
+      assert.match(error, /旧结果.*重试/);
+    }
+  }
+});
+
+test('history 401 delayed redirect rechecks ownership after a newer successful query', async () => {
+  const f = historyTransportFixture();
+  const first = f.window.Workbench.loadHistory();
+  f.respond(0, 401, {detail: 'expired first request'});
+  await first;
+  assert.ok([...f.timers.values()].some(timer => timer.ms === 600), 'current failure scheduled login');
+  const second = f.window.Workbench.loadHistory();
+  f.respond(1, 200, {items: [historyItem('miss', 77)], tasks: []});
+  await second;
+  f.flush(600);
+  assert.equal(f.window.location.href, '/workbench');
+  assert.match(f.document.getElementById('historyItemsBody').innerHTML, /item-77/);
+  assert.equal(f.document.getElementById('historyLoadError').textContent, '');
+});
+
+test('history invalidation while login is delayed never restores private results on failure', async () => {
+  const f = historyTransportFixture();
+  f.document.getElementById('historyItemsBody').innerHTML = 'private-before-401';
+  const first = f.window.Workbench.loadHistory();
+  f.respond(0, 401, {detail: 'expired first request'});
+  await first;
+  const reset = f.window.Workbench.resetHistoryFilter();
+  f.respond(1, 500, {detail: 'no new valid data'});
+  await reset;
+  f.flush(600);
+  assert.doesNotMatch(f.document.getElementById('historyItemsBody').innerHTML, /private-before-401/);
+  assert.match(f.document.getElementById('historyItemsBody').innerHTML, /已清除/);
+  assert.match(f.document.getElementById('historyLoadError').textContent, /重试/);
+});
+
+test('history switch-away scopes its late 401 without changing other apiFetch callers', async () => {
+  const f = historyTransportFixture();
+  f.window.Workbench.switchTab('history');
+  f.window.Workbench.switchTab('home');
+  f.respond(1, 200, {items: []});
+  f.respond(0, 401, {detail: 'history already left'});
+  await new Promise(resolve => setImmediate(resolve));
+  f.flush(600);
+  assert.equal(f.window.location.href, '/workbench');
+  assert.deepEqual(f.toasts, []);
+  const other = f.window.AppUtils.apiFetch('/api/office/messages');
+  f.respond(2, 401, {detail: 'other caller still unauthenticated'});
+  await assert.rejects(other, err => err.status === 401);
+  f.flush(600);
+  assert.equal(f.window.location.href, '/login');
+  assert.equal(f.toasts.length, 1);
+});
+
 test('all templates/scripts have nonce-compatible actions and no inline event handlers', () => {
   const templateRoot = path.join(root,'app/templates');
   const files = fs.readdirSync(templateRoot, {recursive:true}).filter(x => x.endsWith('.html'));
