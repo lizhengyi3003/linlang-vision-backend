@@ -12,7 +12,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, func, or_, select
 
 from app.config import AppSettings
 from app.models.database import DatabaseManager
@@ -584,7 +584,52 @@ class ScreeningService:
             if hit_filter == "hit":
                 t_stmt = t_stmt.where(ScreeningTask.hit_count > 0)
             elif hit_filter == "miss":
-                t_stmt = t_stmt.where(ScreeningTask.hit_count == 0)
+                valid_misses = (
+                    select(func.count(ScreeningItem.id))
+                    .where(
+                        ScreeningItem.task_id == ScreeningTask.id,
+                        ScreeningItem.status == "miss",
+                        ScreeningItem.error_reason == "",
+                    )
+                    .correlate(ScreeningTask)
+                    .scalar_subquery()
+                )
+                invalid_items = (
+                    select(ScreeningItem.id)
+                    .where(
+                        ScreeningItem.task_id == ScreeningTask.id,
+                        or_(ScreeningItem.status != "miss", ScreeningItem.error_reason != ""),
+                    )
+                    .correlate(ScreeningTask)
+                    .exists()
+                )
+                any_items = (
+                    select(ScreeningItem.id)
+                    .where(ScreeningItem.task_id == ScreeningTask.id)
+                    .correlate(ScreeningTask)
+                    .exists()
+                )
+                common_success = and_(
+                    ScreeningTask.hit_count == 0,
+                    ScreeningTask.processed_items > 0,
+                    ScreeningTask.processed_items == ScreeningTask.total_items,
+                    func.trim(ScreeningTask.error_message) == "",
+                    ScreeningTask.ended_at.is_not(None),
+                )
+                completed_file_miss = and_(
+                    ScreeningTask.task_type.in_(("static_image", "video_file")),
+                    ScreeningTask.status == "completed",
+                    valid_misses == ScreeningTask.processed_items,
+                    ~invalid_items,
+                )
+                clean_camera_stop = and_(
+                    ScreeningTask.task_type == "lan_camera",
+                    ScreeningTask.status == "stopped",
+                    ~any_items,
+                )
+                # FlowSession stores "stopped" for both user stops and read/inference failures.
+                # It has no persisted outcome that can distinguish those cases, so never infer a task miss.
+                t_stmt = t_stmt.where(common_success, or_(completed_file_miss, clean_camera_stop))
             tasks = db.scalars(t_stmt.limit(limit)).all()
 
             # 抓拍/结果明细列表
