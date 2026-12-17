@@ -271,9 +271,21 @@
               <option value="miss">仅未命中</option>
             </select>
           </div>
-          <div class="col-md-4 d-flex gap-2">
+          <div class="col-md-3">
+            <label class="form-label small mb-1" for="histStartTime">开始时间</label>
+            <input id="histStartTime" type="datetime-local" class="form-control form-control-sm" aria-describedby="histTimeHint" />
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small mb-1" for="histEndTime">结束时间</label>
+            <input id="histEndTime" type="datetime-local" class="form-control form-control-sm" aria-describedby="histTimeHint" />
+          </div>
+          <div class="col-12 small text-muted" id="histTimeHint">按本地时间筛选，精确到分钟；只填写一端也可以。</div>
+          <div class="col-12 d-flex gap-2">
             <button class="btn btn-primary btn-sm" data-app-click="Workbench.loadHistory" data-app-args="[]">查询</button>
             <button class="btn btn-outline-secondary btn-sm" data-app-click="Workbench.resetHistoryFilter" data-app-args="[]">重置</button>
+          </div>
+          <div class="col-12">
+            <div id="historyLoadError" class="alert alert-warning py-2 mb-0" role="alert" hidden></div>
           </div>
         </div>
       </div>
