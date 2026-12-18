@@ -420,7 +420,8 @@ test('history switch-away scopes its late 401 without changing other apiFetch ca
 });
 
 function flowSession(id = 'A', extra = {}) {
-  return {id, task_id: `task-${id}`, camera_source: `source-${id}`, status: 'running',
+  const sessionId = /^[a-f0-9]{32}$/.test(id) ? id : Buffer.from(id).toString('hex').padEnd(32, '0').slice(0, 32);
+  return {id: sessionId, task_id: `task-${id}`, camera_source: `source-${id}`, status: 'running',
     current_present: 1, count_10m: 2, count_30m: 3, count_60m: 4, alert_count: 0, ...extra};
 }
 
@@ -569,7 +570,7 @@ test('flow disconnect is unconfirmed, and reconnect checks its own session rathe
   assert.match(f.value('flowSessionStatus'), /断开.*未确认停止/);
   assert.equal(f.document.getElementById('btnStartFlow').classList.contains('d-none'), true);
   channel.handlers.onStatus('connected');
-  assert.equal(f.requests[1].url, '/api/flow/status');
+  assert.equal(f.requests[1].url, `/api/flow/status?session_id=${flowSession('A').id}`);
   f.respond(1, {models: {}, latest_session: flowSession('B', {status: 'stopped', current_present: 99})});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.value('flowPresent'), '1');
@@ -737,6 +738,133 @@ test('flow failed stop response preserves outcome and never announces normal com
   assert.match(f.value('flowSessionStatus'), /失败.*异常中断/);
   assert.doesNotMatch(f.value('flowSessionStatus'), /private/);
   assert.deepEqual(f.toasts.at(-1), ['本次统计异常结束，累计数据与告警已保留', 'warning']);
+});
+
+test('flow owned status reconnect confirms its terminal even after another operator updates global latest', async () => {
+  for (const status of ['stopped', 'failed']) {
+    const f=flowFixture();const channel=await f.start();
+    f.frame(channel,'A',{alert_item:{id:'own-hit',task_id:'task-A',created_at:1}});
+    channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+    const request=f.requests[1],url=new URL(request.url,'https://vision.example.com');
+    const own=flowSession('A',{status,current_present:6,error_message:'摄像头读取失败',alerts:[{id:'own-hit',task_id:'task-A',created_at:1}]}),
+      other=flowSession('B',{current_present:99});
+    f.respond(1,{models:{},latest_session:url.searchParams.get('session_id')===own.id?own:other});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(url.pathname,'/api/flow/status');
+    assert.deepEqual([...url.searchParams],[['session_id',own.id]]);
+    assert.equal(f.value('flowPresent'),'6');
+    assert.match(f.value('flowSessionStatus'),status==='stopped'?/已停止/:/失败.*摄像头读取失败/);
+    assert.match(f.html('flowAlertList'),/own-hit/);
+    assert.equal(channel.closed,true);
+    assert.equal(f.requests.length,2);
+  }
+});
+
+test('flow owned status return queries the captured session without starting or adopting a global task', async () => {
+  const f=flowFixture();await f.start();
+  f.window.Workbench.switchTab('home');f.respond(1,{items:[]});
+  f.window.Workbench.switchTab('flow');
+  const request=f.requests[2],url=new URL(request.url,'https://vision.example.com');
+  assert.equal(url.searchParams.get('session_id'),flowSession('A').id);
+  f.respond(2,{models:{},latest_session:flowSession('A',{status:'stopped',current_present:4})});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(f.value('flowSessionStatus'),/已停止/);assert.equal(f.value('flowPresent'),'4');
+  assert.equal(f.requests.filter(r=>r.url==='/api/flow/start').length,1);
+});
+
+test('flow owned status absent local session reads models only and never adopts global latest', async () => {
+  const f=flowFixture();f.window.Workbench.switchTab('flow');
+  assert.equal(f.requests[0].url,'/api/flow/status');
+  f.respond(0,{models:{yunet:{ready:true,label:'synthetic model ready'}},latest_session:flowSession('B',{current_present:99})});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.document.getElementById('flowYunetBadge').textContent,'synthetic model ready');
+  assert.equal(f.value('flowPresent'),'—');assert.match(f.value('flowSessionStatus'),/未开始/);
+  assert.equal(f.channels.length,0);
+});
+
+test('flow owned status missing or timed-out read remains unconfirmed with no global fallback', async () => {
+  for (const status of [404,408]) {
+    const f=flowFixture();const channel=await f.start();f.frame(channel,'A');
+    channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+    const error=new Error(status===404?'会话不存在或不可访问':'synthetic request timeout');error.status=status;
+    f.requests[1].reject(error);await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.requests[1].url,`/api/flow/status?session_id=${flowSession('A').id}`);
+    assert.equal(f.requests.length,2);assert.equal(channel.closed,false);
+    assert.match(f.value('flowSessionStatus'),/待确认.*未确认停止/);
+    assert.equal(f.value('flowPresent'),'1');assert.match(f.html('flowPreviewStage'),/base64,A/);
+    assert.equal(f.document.getElementById('btnStartFlow').classList.contains('d-none'),true);
+    assert.equal(f.document.getElementById('btnStopFlow').disabled,false);
+  }
+});
+
+test('flow owned status rejects a foreign session or wrong task without confirming terminal state', async () => {
+  for (const snapshot of [flowSession('B',{status:'stopped'}),flowSession('A',{status:'stopped',task_id:'foreign-task'}),null]) {
+    const f=flowFixture();const channel=await f.start();
+    channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+    assert.equal(new URL(f.requests[1].url,'https://vision.example.com').searchParams.get('session_id'),flowSession('A').id);
+    f.respond(1,{models:{},latest_session:snapshot});await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(channel.closed,false);assert.match(f.value('flowSessionStatus'),/待确认/);
+    assert.equal(f.requests.length,2);
+  }
+});
+
+test('flow owned status retired response and 401 cannot affect a newer session', async () => {
+  for (const status of [200,401]) {
+    const f=flowFixture({realTransport:true});const old=await f.start();
+    old.handlers.onStatus('disconnected');old.handlers.onStatus('connected');
+    assert.equal(f.requests[1].url,`/api/flow/status?session_id=${flowSession('A').id}`);
+    f.status(old,flowSession('A',{status:'stopped'}));
+    const current=await f.start('B');f.frame(current,'B',{session:flowSession('B',{current_present:7})});
+    const before=[...f.toasts];
+    f.respond(1,status===200?{models:{},latest_session:flowSession('A',{status:'failed',current_present:99})}:{detail:'synthetic expired status'},status);
+    await new Promise(resolve=>setImmediate(resolve));f.flush(600);
+    assert.equal(f.value('flowPresent'),'7');assert.match(f.value('flowSessionStatus'),/统计中.*source-B/);
+    assert.equal(f.window.location.href,'/workbench');assert.deepEqual(f.toasts,before);
+    assert.equal(current.closed,false);
+  }
+});
+
+test('flow owned status newer channel snapshot outranks an in-flight exact HTTP snapshot', async () => {
+  const f=flowFixture();const channel=await f.start();
+  channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+  assert.equal(f.requests[1].url,`/api/flow/status?session_id=${flowSession('A').id}`);
+  f.status(channel,flowSession('A',{current_present:5}));f.frame(channel,'A',{session:flowSession('A',{current_present:8})});
+  f.respond(1,{models:{},latest_session:flowSession('A',{current_present:1})});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.value('flowPresent'),'8');assert.match(f.value('flowSessionStatus'),/统计中/);
+});
+
+test('flow owned status malformed captured ID never falls back to global status', async () => {
+  const f=flowFixture();const pending=f.window.Workbench.startFlow();
+  f.respond(0,flowSession('A',{id:'not-an-owned-id?session_id=other'}));await pending;
+  const channel=f.channels[0];channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.requests.length,1);assert.match(f.value('flowSessionStatus'),/待确认.*未确认停止/);
+  assert.ok(f.toasts.some(args=>String(args).includes('会话编号')));
+  assert.equal(channel.closed,false);
+});
+
+test('flow owned status repeated connected notification sends only one exact query per reconnect', async () => {
+  const f=flowFixture();const channel=await f.start();
+  channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');channel.handlers.onStatus('connected');
+  assert.equal(f.requests.length,2);
+  const url=new URL(f.requests[1].url,'https://vision.example.com');
+  assert.deepEqual([...url.searchParams],[['session_id',flowSession('A').id]]);
+  f.respond(1,{models:{},latest_session:flowSession('A')});await new Promise(resolve=>setImmediate(resolve));
+  f.frame(channel,'A',{session:flowSession('A',{current_present:3})});assert.equal(f.value('flowPresent'),'3');
+});
+
+test('flow owned status current 401 or 403 clears private projection and preserves current auth behavior', async () => {
+  for(const status of [401,403]){
+    const f=flowFixture({realTransport:true});const channel=await f.start();
+    f.frame(channel,'A',{alert_item:{id:'private-owned-hit',task_id:'task-A'}});
+    channel.handlers.onStatus('disconnected');channel.handlers.onStatus('connected');
+    assert.equal(f.requests[1].url,`/api/flow/status?session_id=${flowSession('A').id}`);
+    f.respond(1,{detail:'synthetic access revoked'},status);await new Promise(resolve=>setImmediate(resolve));
+    assert.doesNotMatch(f.html('flowAlertList'),/private-owned-hit/);assert.doesNotMatch(f.html('flowPreviewStage'),/base64,A/);
+    assert.match(f.value('flowSessionStatus'),/失效|无权/);assert.equal(channel.closed,true);
+    f.flush(600);assert.equal(f.window.location.href,status===401?'/login':'/workbench');
+    assert.equal(f.requests.length,2);
+  }
 });
 
 function modelVersion(id = 'nano-A', extra = {}) {
