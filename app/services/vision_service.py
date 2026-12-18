@@ -230,37 +230,82 @@ class VisionService:
             self._custom_yolo_detector = yolo_detector
             self._custom_yunet_detector = yunet_detector
 
+    @classmethod
+    def modes_for_tier(cls, tier: str) -> tuple[str, ...]:
+        return tuple(mode for mode, allowed_tier in cls.DEFAULT_MODE_TIER.items() if allowed_tier == tier)
+
+    @classmethod
+    def validate_mode_assignment(cls, tier: str, modes: list[str] | None) -> list[str]:
+        allowed = cls.modes_for_tier(tier)
+        if not allowed:
+            raise ValueError("权重档位仅支持 YOLO11n 或 YOLO11l")
+        if modes is None:
+            return list(allowed)
+        if (not isinstance(modes, list) or not modes
+                or any(not isinstance(mode, str) or mode not in allowed for mode in modes)):
+            raise ValueError("请指定当前权重档位支持的生效模式，不能跨档或混入无效模式")
+        return [mode for mode in allowed if mode in modes]
+
+    @classmethod
+    def declared_model_modes(cls, version: ModelVersion) -> list[str]:
+        if not version.is_active:
+            return []
+        declared = {mode.strip() for mode in version.active_modes.split(",") if mode.strip()}
+        return [mode for mode in cls.modes_for_tier(version.tier) if mode in declared]
+
+    @classmethod
+    def active_model_bindings(cls, versions: list[ModelVersion]) -> dict[str, ModelVersion]:
+        """Only explicit, tier-correct, uniquely owned modes are effective; no first-row fallback."""
+        claims: dict[str, list[ModelVersion]] = {}
+        for version in versions:
+            for mode in cls.declared_model_modes(version):
+                claims.setdefault(mode, []).append(version)
+        return {mode: rows[0] for mode, rows in claims.items() if len(rows) == 1}
+
+    @staticmethod
+    def model_file_available(file_path: str) -> bool:
+        try:
+            path = Path(file_path)
+            return path.is_file() and path.stat().st_size > 0
+        except (OSError, ValueError):
+            return False
+
+    def prepare_model_version(self, version: ModelVersion) -> None:
+        """Prepare before publishing bindings, retaining cached models used by in-flight tasks.
+
+        Test-detector injection validates allocation only; it is not evidence of usable weights.
+        """
+        if not self.model_file_available(version.file_path):
+            raise ValueError("权重文件不可用或不存在，拒绝切换")
+        if self._custom_yolo_detector is not None:
+            return
+        if YOLO is None:
+            raise ValueError("模型运行依赖不可用，拒绝切换")
+        try:
+            self._load_yolo(version.file_path)
+        except Exception:
+            raise ValueError("模型准备失败，保持原有模式绑定") from None
+
     def resolve_active_model(self, mode: str) -> ActiveModelInfo:
         """按模式解析生效的 YOLO11 档位与权重版本（单帧只跑一档）。"""
-        default_tier = self.DEFAULT_MODE_TIER.get(mode, "YOLO11l")
+        if not isinstance(mode, str) or mode not in self.DEFAULT_MODE_TIER:
+            raise ValueError("不支持的检测模式")
+        default_tier = self.DEFAULT_MODE_TIER[mode]
         with self.db.read_session() as db:
             versions = db.scalars(select(ModelVersion).where(ModelVersion.is_active == True)).all()  # noqa: E712
-            chosen: ModelVersion | None = None
-            for v in versions:
-                modes = [m.strip() for m in v.active_modes.split(",") if m.strip()]
-                if mode in modes:
-                    chosen = v
-                    break
-            if chosen is None:
-                for v in versions:
-                    if v.tier == default_tier:
-                        chosen = v
-                        break
+            chosen = self.active_model_bindings(versions).get(mode)
 
         if chosen is None:
-            path = str(self.settings.yolo11n_weights if default_tier == "YOLO11n" else self.settings.yolo11l_weights)
-            version_name = f"{default_tier}-default"
-            tier = default_tier
-        else:
-            path = chosen.file_path
-            version_name = chosen.version_name
-            tier = chosen.tier
+            return ActiveModelInfo(tier=default_tier, version_name=f"{default_tier}-unbound",
+                                   file_path="", ready=False, reason="当前模式未绑定唯一有效模型版本")
+        path = chosen.file_path
+        version_name = chosen.version_name
+        tier = chosen.tier
 
         if self._custom_yolo_detector is not None:
             return ActiveModelInfo(tier=tier, version_name=version_name, file_path=path, ready=True)
 
-        p = Path(path)
-        if not p.is_file() or p.stat().st_size == 0:
+        if not self.model_file_available(path):
             return ActiveModelInfo(
                 tier=tier,
                 version_name=version_name,
