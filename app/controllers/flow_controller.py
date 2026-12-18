@@ -17,11 +17,26 @@ class FlowStartPayload(BaseModel):
 
 
 @router.get("/status")
-def flow_status(request: Request, _actor: AuthUser = Depends(require_user)):
+def flow_status(
+    request: Request,
+    session_id: str | None = Query(None),
+    actor: AuthUser = Depends(require_user),
+):
     container = get_container(request)
+    if session_id is None:
+        latest_session = container.flow.latest_session()
+    else:
+        if len(request.query_params.getlist("session_id")) != 1:
+            raise HTTPException(status_code=400, detail="人流统计会话编号无效")
+        try:
+            latest_session = container.flow.owned_session(actor, session_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="人流统计会话编号无效") from None
+        if latest_session is None:
+            raise HTTPException(status_code=404, detail="人流统计会话不存在或不可访问")
     return {
         "models": container.vision.model_status_summary(),
-        "latest_session": container.flow.latest_session(),
+        "latest_session": latest_session,
     }
 
 
