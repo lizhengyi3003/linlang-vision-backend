@@ -739,6 +739,311 @@ test('flow failed stop response preserves outcome and never announces normal com
   assert.deepEqual(f.toasts.at(-1), ['本次统计异常结束，累计数据与告警已保留', 'warning']);
 });
 
+function modelVersion(id = 'nano-A', extra = {}) {
+  return {id, tier: 'YOLO11n', version_name: id, file_exists: true, active_modes: [], is_active: false, ...extra};
+}
+
+function modelPickerFixture({realTransport = false} = {}) {
+  const f = fixture({userId: 7, username: 'synthetic-admin', isAdmin: true});
+  const requests = [], toasts = [], bindings = new Map(), timers = new Map();
+  let timerId = 0;
+  f.window.location = {href: '/admin/annotations'};
+  f.context.FormData = FormData;
+  for (const id of ['registerModelForm', 'systemConfigForm', 'reloadModelVersions']) {
+    f.document.getElementById(id).addEventListener = (event, callback) => bindings.set(`${id}:${event}`, callback);
+  }
+  const tbody = f.document.getElementById('modelVersionsBody');
+  let markup = '', controls = [];
+  Object.defineProperty(tbody, 'innerHTML', {get: () => markup, set: html => {
+    markup = html;
+    controls = [...html.matchAll(/<(?:input|button)\b[^>]*>/g)].map(match => {
+      const tag = match[0];
+      const attrs = Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(m => [m[1], decode(m[2])]));
+      const el = {tagName: tag.startsWith('<input') ? 'INPUT' : 'BUTTON', value: attrs.value || '',
+        checked: /\schecked(?:\s|>)/.test(tag), disabled: /\sdisabled(?:\s|>)/.test(tag),
+        getAttribute: name => attrs[name] ?? null, dataset: {}};
+      if (attrs.id) f.elements.set(attrs.id, el);
+      return el;
+    });
+  }});
+  const select = selector => {
+    let result = controls.filter(el => el.tagName === 'INPUT' && el.getAttribute('type') === 'checkbox');
+    for (const m of selector.matchAll(/\[([\w-]+)="([^"]*)"\]/g)) result = result.filter(el => el.getAttribute(m[1]) === m[2]);
+    if (selector.includes(':checked')) result = result.filter(el => el.checked);
+    return result;
+  };
+  tbody.querySelectorAll = selector => selector === 'input, button' ? controls : selector.includes('input') ? select(selector) : controls;
+  f.document.querySelectorAll = selector => selector.includes('input') ? select(selector) : [];
+  f.context.setTimeout = (callback, ms) => {const id = ++timerId; timers.set(id, {callback, ms}); return id;};
+  f.context.clearTimeout = id => timers.delete(id);
+  const transport = (url, options, isCurrent) => {
+    if (url === '/api/admin/models' || /\/models\/[^/]+\/activate$/.test(url)) {
+      return new Promise((resolve, reject) => requests.push({url, options, isCurrent, resolve, reject}));
+    }
+    const data = url === '/api/admin/system-config' ? {} : {items: [], tasks: [], samples: []};
+    return Promise.resolve(realTransport ? Response.json(data) : data);
+  };
+  if (realTransport) {
+    f.context.fetch = transport;
+    f.document.getElementById('globalToastBox').appendChild = element => toasts.push(element.textContent);
+  } else {
+    f.window.AppUtils.apiFetch = transport;
+    f.window.AppUtils.showToast = (...args) => toasts.push(args);
+  }
+  vm.runInContext(source('admin.js'), f.context);
+  const respond = (index, versions, status = 200) => {
+    const data = Array.isArray(versions) ? {versions} : versions;
+    requests[index].resolve(realTransport ? Response.json(data, {status}) : data);
+  };
+  const init = async versions => {
+    const pending = f.window.AdminApp.initAnnotationsPage();
+    respond(requests.length - 1, versions); await pending;
+  };
+  const choose = (id, mode) => {
+    const button = controls.find(el => el.tagName === 'BUTTON'
+      && JSON.parse(el.getAttribute('data-app-args') || '[]')[0] === id);
+    assert(button, `model action for ${id}`);
+    const token = JSON.parse(button.getAttribute('data-app-args'))[1];
+    const candidates = select('input[type="checkbox"]');
+    const control = candidates.find(el => el.value === mode && el.getAttribute('data-model-version') === id);
+    assert(control, `mode ${mode} for ${id}`); control.checked = true;
+    return {button, token, control};
+  };
+  const activate = button => f.window.AdminApp.activateModel(...JSON.parse(button.getAttribute('data-app-args')));
+  const refresh = () => bindings.get('reloadModelVersions:click')();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const flush = ms => {for (const [id, timer] of [...timers]) if (timer.ms === ms) {timers.delete(id); timer.callback();}};
+  return {...f, requests, toasts, bindings, respond, init, choose, activate, refresh, settle, flush,
+    html: () => tbody.innerHTML, controls: () => controls};
+}
+
+test('model picker shows actual Chinese bindings and keeps partially or fully active versions selectable', async () => {
+  const f = modelPickerFixture();
+  await f.init([modelVersion('n', {active_modes: ['flow'], is_active: true}),
+    modelVersion('l', {tier: 'YOLO11l', active_modes: ['static_image', 'video_file'], is_active: true})]);
+  assert.match(f.html(), /人流统计/);
+  assert.match(f.html(), /摄像头实时比对/);
+  assert.match(f.html(), /静态图片/);
+  assert.match(f.html(), /视频抽帧/);
+  assert.equal(f.controls().filter(el => el.tagName === 'INPUT').length, 4);
+  assert.equal(f.controls().filter(el => el.tagName === 'BUTTON').length, 2);
+  assert.equal(f.choose('n', 'lan_camera').control.disabled, false);
+  assert.equal(f.choose('l', 'video_file').control.disabled, false);
+  assert.match(f.document.getElementById('modelVersionStatus').textContent, /未选.*保持/);
+});
+
+test('model picker refuses empty selections, unavailable files, unknown tiers and cross-tier tampering', async () => {
+  const f = modelPickerFixture();
+  await f.init([modelVersion(), modelVersion('missing', {file_exists: false}), modelVersion('unknown', {tier:'other'}),
+    modelVersion('indeterminate', {file_exists: 'true'})]);
+  const buttons = f.controls().filter(el => el.tagName === 'BUTTON');
+  const empty = f.activate(buttons[0]);
+  assert.equal(f.requests.length, 1);
+  await empty;
+  const picked = f.choose('nano-A', 'flow'); picked.control.value = 'video_file';
+  await f.activate(picked.button);
+  assert.equal(f.requests.length, 1);
+  for (const id of ['missing','unknown','indeterminate']) {
+    const button = buttons.find(el => JSON.parse(el.getAttribute('data-app-args'))[0] === id);
+    assert(button.disabled); await f.activate(button);
+  }
+  assert.equal(f.requests.length, 1);
+});
+
+test('model picker posts explicit selected modes only and waits for authoritative reload before success', async () => {
+  const f = modelPickerFixture(); await f.init([modelVersion()]);
+  const picked=f.choose('nano-A', 'flow');
+  const pending=f.activate(picked.button);
+  assert.equal(picked.control.disabled,true);
+  assert.equal(picked.button.disabled,true);
+  assert.deepEqual(JSON.parse(f.requests[1].options.body), {modes:['flow']});
+  assert.equal(f.requests[1].url,'/api/admin/models/nano-A/activate');
+  f.respond(1, {modes:{flow:{ready:true}}}); await f.settle();
+  assert.equal(f.requests[2].url,'/api/admin/models');
+  assert.equal(f.toasts.some(args=>args[1]==='success'),false);
+  f.respond(2,[modelVersion('nano-A',{active_modes:['flow'],is_active:true})]); await pending;
+  assert.equal(f.toasts.filter(args=>args[1]==='success').length,1);
+  assert.match(f.html(),/人流统计/);
+  assert.equal(f.controls().filter(el=>el.tagName==='INPUT'&&el.checked).length,0);
+});
+
+test('model picker can explicitly assign both allowed modes for either tier and blocks concurrent writes', async () => {
+  for (const [tier,modes] of [['YOLO11n',['lan_camera','flow']],['YOLO11l',['static_image','video_file']]]) {
+    const f=modelPickerFixture(); await f.init([modelVersion('target',{tier}),modelVersion('other',{tier})]);
+    const picked=f.choose('target',modes[0]); f.choose('target',modes[1]);
+    const pending=f.activate(picked.button);
+    await f.activate(picked.button);
+    await f.activate(f.choose('other',modes[0]).button);
+    assert.equal(f.requests.length,2);
+    assert.deepEqual(JSON.parse(f.requests[1].options.body),{modes});
+    f.respond(1,{}); await f.settle();
+    f.respond(2,[modelVersion('target',{tier,active_modes:modes,is_active:true}),modelVersion('other',{tier})]); await pending;
+    assert.equal(f.toasts.filter(args=>args[1]==='success').length,1);
+  }
+});
+
+test('model picker preserves choices on activation failure and requires fresh state before another write', async () => {
+  const f=modelPickerFixture(); await f.init([modelVersion()]);
+  const picked=f.choose('nano-A','flow'); const pending=f.activate(picked.button);
+  f.requests[1].reject(new Error('synthetic switch failure')); await pending;
+  assert.equal(picked.control.checked,true);
+  assert.equal(f.toasts.some(args=>args[1]==='success'),false);
+  assert.match(f.document.getElementById('modelVersionStatus').textContent,/失败.*刷新/);
+  await f.activate(picked.button); assert.equal(f.requests.length,2);
+  const refresh=f.refresh(); f.respond(2,[modelVersion()]); await refresh;
+  assert.equal(f.choose('nano-A','flow').control.disabled,false);
+});
+
+test('model picker never reports confirmed activation when reload fails or returns different bindings', async () => {
+  for (const fail of [false,true]) {
+    const f=modelPickerFixture();await f.init([modelVersion()]);
+    const pending=f.activate(f.choose('nano-A','flow').button);
+    f.respond(1,{});await f.settle();
+    if(fail)f.requests[2].reject(new Error('synthetic refresh failure'));
+    else f.respond(2,[modelVersion()]);
+    await pending;
+    assert.equal(f.toasts.some(args=>args[1]==='success'),false);
+    assert.match(f.document.getElementById('modelVersionStatus').textContent,/未确认|未能确认/);
+  }
+});
+
+test('model picker last read wins and retained old action cannot consume a refreshed selection', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion()]);
+  const old=f.choose('nano-A','flow').button;
+  const a=f.refresh(),b=f.refresh();
+  f.respond(2,[modelVersion('nano-A',{version_name:'current-B'})]);await b;
+  f.respond(1,[modelVersion('nano-A',{version_name:'retired-A'})]);await a;
+  assert.match(f.html(),/current-B/);assert.doesNotMatch(f.html(),/retired-A/);
+  f.choose('nano-A','lan_camera');await f.activate(old);
+  assert.equal(f.requests.length,3);
+});
+
+test('model picker invalid list payload fails closed instead of showing an empty confirmed list', async () => {
+  const f=modelPickerFixture();const pending=f.window.AdminApp.initAnnotationsPage();
+  f.respond(0,{versions:null});await pending;
+  assert.match(f.document.getElementById('modelVersionStatus').textContent,/失败|无效/);
+  assert.equal(f.controls().filter(el=>el.tagName==='BUTTON'&&!el.disabled).length,0);
+  assert.equal(f.toasts.some(args=>args[1]==='success'),false);
+});
+
+test('model picker permission loss clears rows and rejects late response and retained controls', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion()]);
+  const old=f.choose('nano-A','flow').button;const pending=f.activate(old);
+  f.window.APP_CONFIG.isAdmin=false;
+  f.respond(1,{});await pending;
+  assert.doesNotMatch(f.html(),/nano-A/);
+  assert.match(f.document.getElementById('modelVersionStatus').textContent,/权限|无权/);
+  await f.activate(old);assert.equal(f.requests.length,2);
+});
+
+test('model picker account switch cannot let an old finally unlock or repaint the new actor read', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion()]);
+  const old=f.activate(f.choose('nano-A','flow').button);
+  f.window.APP_CONFIG={userId:8,username:'synthetic-admin-B',isAdmin:true};
+  const next=f.refresh();
+  f.respond(1,{});await old;
+  assert.equal(f.document.getElementById('reloadModelVersions').disabled,true);
+  assert.doesNotMatch(f.html(),/nano-A/);
+  f.respond(2,[modelVersion('actor-B')]);await next;
+  assert.match(f.html(),/actor-B/);
+  assert.equal(f.toasts.some(args=>args[1]==='success'),false);
+});
+
+test('model picker real transport clears current 401/403 and keeps the current login redirect', async () => {
+  for(const status of [401,403]){
+    const f=modelPickerFixture({realTransport:true});await f.init([modelVersion()]);
+    const pending=f.activate(f.choose('nano-A','flow').button);
+    f.respond(1,{detail:'synthetic permission loss'},status);await pending;
+    assert.doesNotMatch(f.html(),/nano-A/);
+    assert.match(f.document.getElementById('modelVersionStatus').textContent,/权限|失效|无权/);
+    f.flush(600);assert.equal(f.window.location.href,status===401?'/login':'/admin/annotations');
+    assert.equal(f.requests.length,2);
+  }
+});
+
+test('model picker generated actions remain delegated, escaped, labelled and keyboard-native', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion('safe',{version_name:'<img src=x onerror=bad>'})]);
+  assert.match(f.html(),/&lt;img/);assert.doesNotMatch(f.html(),/<img/);
+  assert.match(f.html(),/<label\b[^>]*for="[^"]+"/);
+  assert.match(f.html(),/<input\b[^>]*type="checkbox"/);
+  assert.doesNotMatch(f.html(),/\son(?:click|change)\s*=/i);
+  const picked=f.choose('safe','flow');
+  const [action,args]=actions(f.html()).find(([action])=>action==='AdminApp.activateModel');
+  assert(action);const seen=[];
+  f.window.AdminApp.activateModel=(...a)=>seen.push(a);f.dispatch(action,args);
+  assert.deepEqual(seen,[JSON.parse(picked.button.getAttribute('data-app-args'))]);
+});
+
+test('model picker blocks writes during loading and never offers unknown authority a model list', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion()]);
+  const picked=f.choose('nano-A','flow'),pending=f.refresh();
+  assert.equal(picked.button.disabled,true);assert.equal(picked.control.disabled,true);
+  await f.activate(picked.button);assert.equal(f.requests.length,2);
+  assert.match(f.document.getElementById('modelVersionStatus').textContent,/正在读取.*未确认/);
+  f.respond(1,[modelVersion()]);await pending;
+  const unknown=modelPickerFixture();unknown.window.APP_CONFIG.isAdmin=false;
+  await unknown.window.AdminApp.initAnnotationsPage();
+  assert.equal(unknown.requests.length,0);
+  assert.match(unknown.document.getElementById('modelVersionStatus').textContent,/权限/);
+});
+
+test('model picker failed manual reload retains clearly stale bindings and selections without enabling writes', async () => {
+  const f=modelPickerFixture();await f.init([modelVersion()]);
+  const picked=f.choose('nano-A','flow'),pending=f.refresh();
+  f.requests[1].reject(new Error('synthetic offline'));await pending;
+  assert.equal(picked.control.checked,true);
+  assert.equal(picked.button.disabled,true);
+  assert.equal(f.document.getElementById('reloadModelVersions').disabled,false);
+  assert.match(f.document.getElementById('modelVersionStatus').textContent,/失败.*旧绑定.*刷新/);
+  await f.activate(picked.button);assert.equal(f.requests.length,2);
+});
+
+test('model picker real transport ignores a superseded list 401 after a newer authoritative list', async () => {
+  const f=modelPickerFixture({realTransport:true});await f.init([modelVersion()]);
+  const old=f.refresh(),current=f.refresh();
+  f.respond(2,[modelVersion('new-list')]);await current;
+  f.respond(1,{detail:'synthetic obsolete read'},401);await old;f.flush(600);
+  assert.equal(f.window.location.href,'/admin/annotations');
+  assert.match(f.html(),/new-list/);
+  assert.deepEqual(f.toasts,[]);
+});
+
+test('model picker real transport old actor 401 cannot redirect the next actor or consume its request', async () => {
+  const f=modelPickerFixture({realTransport:true});await f.init([modelVersion()]);
+  const old=f.activate(f.choose('nano-A','flow').button);
+  f.window.APP_CONFIG={userId:8,username:'synthetic-admin-B',isAdmin:true};
+  const current=f.refresh();
+  f.respond(1,{detail:'synthetic obsolete activation'},401);await old;f.flush(600);
+  assert.equal(f.window.location.href,'/admin/annotations');
+  assert.equal(f.document.getElementById('reloadModelVersions').disabled,true);
+  assert.deepEqual(f.toasts,[]);
+  f.respond(2,[modelVersion('actor-B')]);await current;
+  assert.match(f.html(),/actor-B/);
+});
+
+test('model picker real transport permission failure during post-activation read is not overwritten by success', async () => {
+  for(const status of [401,403]){
+    const f=modelPickerFixture({realTransport:true});await f.init([modelVersion()]);
+    const pending=f.activate(f.choose('nano-A','flow').button);
+    f.respond(1,{});await f.settle();
+    f.respond(2,{detail:'synthetic read permission revoked'},status);await pending;
+    assert.doesNotMatch(f.html(),/nano-A/);
+    assert.match(f.document.getElementById('modelVersionStatus').textContent,/失效|无权/);
+    assert.equal(f.toasts.some(message=>String(message).includes('服务端确认')),false);
+    f.flush(600);assert.equal(f.window.location.href,status===401?'/login':'/admin/annotations');
+  }
+});
+
+test('model picker template explains tier scope and preserves native status, refresh and existing forms', () => {
+  const html=fs.readFileSync(path.join(root,'app/templates/admin/annotations.html'),'utf8');
+  assert.match(html,/<button\b[^>]*type="button"[^>]*id="reloadModelVersions"/);
+  assert.match(html,/<div\b[^>]*id="modelVersionStatus"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html,/未选模式保持原绑定/);
+  for(const id of ['registerModelForm','systemConfigForm','modelTier','modelVerName','modelFileInput','modelFilePath']) {
+    assert.match(html,new RegExp(`id="${id}"`));
+  }
+});
+
 test('all templates/scripts have nonce-compatible actions and no inline event handlers', () => {
   const templateRoot = path.join(root,'app/templates');
   const files = fs.readdirSync(templateRoot, {recursive:true}).filter(x => x.endsWith('.html'));
