@@ -343,6 +343,8 @@ window.Workbench = (function () {
     if (request.epoch !== state.flowEpoch || request.view !== state.flowView) return false;
     return request.kind === "status"
       ? request.seq === state.flowStatusSeq && request.tab === state.tab
+        && (!request.view || (request.view.session.id === request.sessionId
+          && request.view.session.task_id === request.taskId))
       : state.flowOperation === request;
   }
 
@@ -444,10 +446,18 @@ window.Workbench = (function () {
   async function loadFlowStatus() {
     if (state.flowAuthRequest || state.flowOperation?.kind === "start") return;
     const request = {kind: "status", epoch: state.flowEpoch, view: state.flowView,
-      seq: ++state.flowStatusSeq, tab: state.tab};
+      seq: ++state.flowStatusSeq, tab: state.tab,
+      sessionId: state.flowView?.session.id, taskId: state.flowView?.session.task_id};
     renderFlowMetrics();
     try {
-      const data = await apiFetch("/api/flow/status", {}, () => isCurrentFlowRequest(request));
+      let url = "/api/flow/status";
+      if (request.view) {
+        if (typeof request.sessionId !== "string" || !/^[a-f0-9]{32}$/.test(request.sessionId)) {
+          throw new Error("本次统计会话编号无效，状态待确认，请勿重复启动");
+        }
+        url += `?${new URLSearchParams({session_id: request.sessionId}).toString()}`;
+      }
+      const data = await apiFetch(url, {}, () => isCurrentFlowRequest(request));
       if (!isCurrentFlowRequest(request)) return;
       const yunet = data.models?.yunet || {};
       const yolo = data.models?.modes?.flow || {};
@@ -458,7 +468,8 @@ window.Workbench = (function () {
       xb.className = `badge py-2 px-3 ${yolo.ready ? "bg-primary" : "bg-warning text-dark"}`;
       xb.textContent = yolo.ready ? `嫌疑人模型：${yolo.tier}（${yolo.version_name}）` : `嫌疑人模型未就绪：${yolo.tier || "YOLO11n"}`;
 
-      // latest_session is global. Never adopt another operator/session's result.
+      // With an ID this is the owned snapshot; without one only model badges
+      // are read. In either case never adopt a foreign session/task projection.
       if (!applyFlowSnapshot(request.view, data.latest_session)) renderFlowMetrics();
     } catch (err) {
       if (!isCurrentFlowRequest(request)) return;
