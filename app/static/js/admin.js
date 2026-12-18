@@ -182,7 +182,81 @@ window.AdminApp = (function () {
   }
 
   // ==================== FR-13 标注、模型版本与系统配置 ====================
+  const modelModes = {
+    YOLO11n: [["lan_camera", "摄像头实时比对"], ["flow", "人流统计"]],
+    YOLO11l: [["static_image", "静态图片"], ["video_file", "视频抽帧"]],
+  };
+  const modelPicker = {context: null, rows: new Map(), generation: 0, read: null, busy: null,
+    stale: true, authRequest: null};
+
+  function modelActor() {
+    const cfg = window.APP_CONFIG || {};
+    return cfg.isAdmin === true && (typeof cfg.userId === "number" || typeof cfg.userId === "string")
+      && String(cfg.userId) ? JSON.stringify([cfg.userId, cfg.username || ""]) : null;
+  }
+
+  function modelMessage(message) {
+    document.getElementById("modelVersionStatus").textContent = message;
+  }
+
+  function resetModelContext(actor) {
+    modelPicker.context = actor ? {actor} : null;
+    modelPicker.generation += 1;
+    modelPicker.rows.clear();
+    modelPicker.read = null;
+    modelPicker.busy = null;
+    modelPicker.authRequest = null;
+    modelPicker.stale = true;
+    document.getElementById("modelVersionsBody").innerHTML = "";
+  }
+
+  function ownsModelContext(context) {
+    if (!context || modelPicker.context !== context) return false;
+    if (modelActor() !== context.actor) {
+      resetModelContext(modelActor());
+      modelMessage("账号或管理员权限已变化，旧版本列表已清除，请刷新核对。");
+      updateModelControls();
+      return false;
+    }
+    return true;
+  }
+
+  function currentModelRequest(request) {
+    if (!ownsModelContext(request.context)) return false;
+    if (modelPicker.authRequest) return modelPicker.authRequest === request;
+    return request.kind === "read" ? modelPicker.read === request : modelPicker.busy === request;
+  }
+
+  function updateModelControls() {
+    const blocked = !modelPicker.context || Boolean(modelPicker.authRequest);
+    const pending = Boolean(modelPicker.read || modelPicker.busy);
+    const controls = document.getElementById("modelVersionsBody").querySelectorAll("input, button");
+    for (const control of controls) {
+      const row = modelPicker.rows.get(control.getAttribute("data-model-version"));
+      control.disabled = blocked || pending || modelPicker.stale || !row?.available;
+    }
+    document.getElementById("reloadModelVersions").disabled = blocked || pending;
+  }
+
+  function rejectModelAccess(error, request) {
+    if (error.status !== 401 && error.status !== 403) return false;
+    // Preserve the current 401's delayed login fallback, while retiring all
+    // other requests, selections and version identities for this account.
+    modelPicker.authRequest = request;
+    modelPicker.generation += 1;
+    modelPicker.rows.clear();
+    modelPicker.read = null;
+    modelPicker.busy = null;
+    modelPicker.stale = true;
+    document.getElementById("modelVersionsBody").innerHTML = "";
+    modelMessage(error.status === 401 ? "登录状态已失效，版本信息已清除，请重新登录。"
+      : "当前账号无权管理模型，版本信息已清除。");
+    updateModelControls();
+    return true;
+  }
+
   async function initAnnotationsPage() {
+    document.getElementById("reloadModelVersions").addEventListener("click", () => loadModelVersions());
     await Promise.all([loadModelVersions(), loadSystemConfigForm(), loadAnnotationsAndCandidates()]);
 
     document.getElementById("registerModelForm").addEventListener("submit", async (e) => {
@@ -229,32 +303,121 @@ window.AdminApp = (function () {
     document.getElementById("sysAdminFooter").value = cfg.admin_footer || "";
   }
 
-  async function loadModelVersions() {
-    const data = await apiFetch("/api/admin/models");
-    const tbody = document.getElementById("modelVersionsBody");
-    const list = data.versions || [];
-    tbody.innerHTML = list.map((v) => `
-      <tr>
-        <td><strong>${escapeHtml(v.tier)}</strong> · ${escapeHtml(v.version_name)}</td>
-        <td>${v.file_exists ? `<span class="badge bg-success">可用</span>` : `<span class="badge bg-warning text-dark">缺失</span>`}</td>
-        <td>${v.active_modes.length ? escapeHtml(v.active_modes.join(", ")) : `<span class="text-muted">未绑定</span>`}</td>
-        <td>
-          ${v.is_active ? `<span class="badge bg-primary">当前生效</span>` : `<button class="btn btn-outline-primary btn-sm" data-app-click="AdminApp.activateModel" data-app-args="${escapeHtml(JSON.stringify([v.id]))}">切换生效</button>`}
-        </td>
-      </tr>`).join("");
+  async function loadModelVersions(operation = null) {
+    const actor = modelActor();
+    if (modelPicker.context?.actor !== actor) resetModelContext(actor);
+    if (!actor || modelPicker.authRequest) {
+      modelMessage("管理员权限不可用，请重新登录核对权限。");
+      updateModelControls();
+      return false;
+    }
+    if (modelPicker.busy && modelPicker.busy !== operation) return false;
+    const request = {kind: "read", context: modelPicker.context};
+    modelPicker.read = request;
+    modelPicker.stale = true;
+    modelMessage("正在读取服务端绑定，当前显示未确认，请稍候。");
+    updateModelControls();
+    try {
+      const data = await apiFetch("/api/admin/models", {}, () => currentModelRequest(request));
+      if (!currentModelRequest(request)) return false;
+      if (!Array.isArray(data?.versions) || data.versions.some(v => !v || typeof v.id !== "string"
+          || !v.id || !Array.isArray(v.active_modes) || v.active_modes.some(m => typeof m !== "string"))
+          || new Set(data.versions.map(v => v.id)).size !== data.versions.length) {
+        throw new Error("版本列表响应无效");
+      }
+      renderModelVersions(data.versions);
+      modelPicker.stale = false;
+      modelMessage("已读取服务端实际绑定。仅切换勾选模式，未选模式保持原绑定；只影响新发起的任务。");
+      return true;
+    } catch (err) {
+      if (!currentModelRequest(request)) return false;
+      if (!rejectModelAccess(err, request)) {
+        modelMessage(`版本读取失败：${err.message || "请求异常"}。已有显示为旧绑定，请刷新后再操作。`);
+      }
+      return false;
+    } finally {
+      if (ownsModelContext(request.context) && modelPicker.read === request) {
+        modelPicker.read = null;
+        updateModelControls();
+      }
+    }
   }
 
-  async function activateModel(versionId) {
+  function renderModelVersions(list) {
+    const tbody = document.getElementById("modelVersionsBody");
+    modelPicker.generation += 1;
+    modelPicker.rows.clear();
+    const generation = modelPicker.generation;
+    tbody.innerHTML = list.length ? list.map((v, index) => {
+      const options = Object.hasOwn(modelModes, v.tier) ? modelModes[v.tier] : [];
+      const allowed = options.map(([mode]) => mode);
+      const available = options.length > 0 && v.file_exists === true
+        && v.active_modes.every(mode => allowed.includes(mode));
+      modelPicker.rows.set(v.id, {version: v, allowed, available, generation});
+      const names = v.active_modes.map(mode => options.find(([value]) => mode === value)?.[1] || "未知模式");
+      return `
+      <tr>
+        <td><strong>${escapeHtml(v.tier)}</strong> · ${escapeHtml(v.version_name)}</td>
+        <td>${v.file_exists === true ? `<span class="badge bg-success">可用</span>`
+          : `<span class="badge bg-warning text-dark">${v.file_exists === false ? "缺失" : "状态未知"}</span>`}</td>
+        <td>${names.length ? escapeHtml(names.join("、")) : `<span class="text-muted">未绑定</span>`}</td>
+        <td>
+          <fieldset class="mb-2"><legend class="visually-hidden">为 ${escapeHtml(v.version_name)} 选择生效模式</legend>
+            ${options.map(([mode, name], optionIndex) => {
+              const id = `model-mode-${generation}-${index}-${optionIndex}`;
+              return `<div class="form-check"><input type="checkbox" class="form-check-input" id="${id}" value="${mode}" data-model-version="${escapeHtml(v.id)}"${available ? "" : " disabled"} />
+                <label class="form-check-label" for="${id}">${name}</label></div>`;
+            }).join("")}
+          </fieldset>
+          ${available ? "" : `<div class="small text-warning mb-1">${!options.length ? "档位未知，不能启用" : "文件或模式信息不可用，不能启用"}</div>`}
+          <button type="button" class="btn btn-outline-primary btn-sm" data-model-version="${escapeHtml(v.id)}" data-app-click="AdminApp.activateModel" data-app-args="${escapeHtml(JSON.stringify([v.id, generation]))}"${available ? "" : " disabled"}>切换所选模式</button>
+        </td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="4" class="text-center text-muted py-3">暂无已登记权重版本</td></tr>`;
+  }
+
+  async function activateModel(versionId, generation) {
+    const context = modelPicker.context;
+    if (!ownsModelContext(context) || modelPicker.authRequest || modelPicker.busy || modelPicker.read || modelPicker.stale) return;
+    const row = modelPicker.rows.get(versionId);
+    if (!row?.available || generation !== row.generation) return;
+    const selected = [...document.getElementById("modelVersionsBody").querySelectorAll('input[type="checkbox"]:checked')]
+      .filter(el => el.getAttribute("data-model-version") === versionId).map(el => el.value);
+    if (!selected.length || selected.some(mode => !row.allowed.includes(mode))) {
+      modelMessage("请选择当前档位支持的至少一个生效模式，不能跨档；未选模式保持原绑定。");
+      return;
+    }
+    const modes = row.allowed.filter(mode => selected.includes(mode));
+    const request = {kind: "activate", context};
+    modelPicker.busy = request;
+    modelMessage("正在提交所选模式，请勿重复操作；实际绑定将在提交后重新读取。");
+    updateModelControls();
     try {
-      await apiFetch(`/api/admin/models/${versionId}/activate`, {
+      await apiFetch(`/api/admin/models/${encodeURIComponent(versionId)}/activate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      showToast("权重版本切换成功，新发起任务立即生效", "success");
-      loadModelVersions();
+        body: JSON.stringify({modes}),
+      }, () => currentModelRequest(request));
+      if (!currentModelRequest(request)) return;
+      const refreshed = await loadModelVersions(request);
+      if (!currentModelRequest(request)) return;
+      const current = modelPicker.rows.get(versionId);
+      if (!refreshed || !current || !modes.every(mode => current.version.active_modes.includes(mode))) {
+        modelMessage("切换请求已提交，但未能确认所选模式的当前绑定，请刷新核对，勿重复提交。");
+        return;
+      }
+      showToast("所选模式绑定已由服务端确认，新发起任务使用当前绑定", "success");
     } catch (err) {
-      showToast(err.message, "danger");
+      if (!currentModelRequest(request)) return;
+      if (!rejectModelAccess(err, request)) {
+        modelPicker.stale = true;
+        modelMessage(`模式切换失败：${err.message || "请求异常"}。已保留选择，请刷新服务端绑定后再操作。`);
+      }
+    } finally {
+      if (ownsModelContext(context) && modelPicker.busy === request) {
+        modelPicker.busy = null;
+        updateModelControls();
+      }
     }
   }
 

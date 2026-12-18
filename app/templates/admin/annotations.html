@@ -9,7 +9,12 @@
   <!-- 模型版本管理 -->
   <div class="col-lg-6">
     <div class="panel-card p-3 h-100">
-      <h6 class="fw-bold mb-2">YOLO11n / YOLO11l 权重版本</h6>
+      <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-2">
+        <h6 class="fw-bold mb-0">YOLO11n / YOLO11l 权重版本</h6>
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="reloadModelVersions">刷新版本列表</button>
+      </div>
+      <p class="small text-muted mb-2">YOLO11n：摄像头实时比对、人流统计；YOLO11l：静态图片、视频抽帧。仅切换勾选模式，未选模式保持原绑定，不改变已开始的任务。</p>
+      <div id="modelVersionStatus" class="small text-muted mb-3" role="status" aria-live="polite">尚未读取服务端版本绑定</div>
       <form id="registerModelForm" class="row g-2 mb-3">
         <div class="col-4">
           <select id="modelTier" class="form-select form-select-sm">
@@ -33,7 +38,7 @@
       <div class="table-responsive">
         <table class="table table-sm align-middle mb-0 small">
           <thead class="table-light">
-            <tr><th>档位 / 版本</th><th>文件</th><th>生效模式</th><th>操作</th></tr>
+            <tr><th>档位 / 版本</th><th>文件</th><th>实际绑定</th><th>选择生效模式</th></tr>
           </thead>
           <tbody id="modelVersionsBody"></tbody>
         </table>
