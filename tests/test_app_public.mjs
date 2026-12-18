@@ -419,6 +419,326 @@ test('history switch-away scopes its late 401 without changing other apiFetch ca
   assert.equal(f.toasts.length, 1);
 });
 
+function flowSession(id = 'A', extra = {}) {
+  return {id, task_id: `task-${id}`, camera_source: `source-${id}`, status: 'running',
+    current_present: 1, count_10m: 2, count_30m: 3, count_60m: 4, alert_count: 0, ...extra};
+}
+
+function flowFixture({realTransport = false} = {}) {
+  const f = fixture();
+  const requests = [], channels = [], toasts = [], timers = new Map();
+  let timerId = 0;
+  for (const id of ['btnStartFlow', 'btnStopFlow', 'flowCameraSource', 'flowPresent', 'flow10m',
+    'flow30m', 'flow60m', 'flowAlertCount', 'flowSessionStatus', 'flowPreviewStage', 'flowAlertList']) {
+    const element = f.document.getElementById(id);
+    const classes = new Set(id === 'btnStopFlow' ? ['d-none'] : []);
+    element.classList = {add: name => classes.add(name), remove: name => classes.delete(name),
+      contains: name => classes.has(name), toggle(name, enabled) { enabled ? classes.add(name) : classes.delete(name); }};
+    element.disabled = false;
+    element.prepend = child => { element.innerHTML = child.innerHTML + element.innerHTML; };
+  }
+  f.document.getElementById('flowCameraSource').value = 'synthetic-camera';
+  f.window.location = {href: '/workbench'};
+  f.context.setTimeout = (callback, ms) => { const id = ++timerId; timers.set(id, {callback, ms}); return id; };
+  f.context.clearTimeout = id => timers.delete(id);
+  if (realTransport) {
+    f.context.fetch = (url, options) => new Promise((resolve, reject) => requests.push({url, options, resolve, reject}));
+    f.document.getElementById('globalToastBox').appendChild = element => toasts.push(element.textContent);
+  } else {
+    f.window.AppUtils.apiFetch = (url, options, isCurrent) => new Promise((resolve, reject) => requests.push({url, options, isCurrent, resolve, reject}));
+    f.window.AppUtils.showToast = (...args) => toasts.push(args);
+  }
+  f.window.AppUtils.connectChannelWS = (url, token, handlers) => {
+    assert.equal(url, '/ws/flow');
+    const channel = {handlers, closed: false, close() { this.closed = true; handlers.onStatus?.('disconnected'); }};
+    channels.push(channel);
+    return channel;
+  };
+  vm.runInContext(source('workbench.js'), f.context);
+  const respond = (index, data, status = 200) => requests[index].resolve(realTransport ? Response.json(data, {status}) : data);
+  const start = async (id = 'A') => {
+    const pending = f.window.Workbench.startFlow();
+    respond(requests.length - 1, flowSession(id));
+    await pending;
+    return channels.at(-1);
+  };
+  const frame = (channel, id, extra = {}) => channel.handlers.onMessage({type: 'flow_frame', data: {
+    session: flowSession(id), frame_b64: `data:image/jpeg;base64,${id}`, ...extra,
+  }});
+  const status = (channel, session) => channel.handlers.onMessage({type: 'flow_status', data: {latest_session: session}});
+  const value = id => String(f.document.getElementById(id).textContent);
+  const html = id => f.document.getElementById(id).innerHTML;
+  const flush = ms => { for (const [id, timer] of [...timers]) if (timer.ms === ms) { timers.delete(id); timer.callback(); } };
+  return {...f, requests, channels, toasts, timers, respond, start, frame, status, value, html, flush};
+}
+
+test('flow accepts only its selected session and task-associated alerts, without duplicate alerts', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  const alert = {id: 'alert-A', task_id: 'task-A', created_at: 1};
+  f.frame(channel, 'A', {alert_item: alert});
+  assert.equal(f.value('flowPresent'), '1');
+  assert.match(f.html('flowPreviewStage'), /base64,A/);
+  assert.match(f.html('flowAlertList'), /alert-A/);
+  f.frame(channel, 'A', {alert_item: alert});
+  assert.equal((f.html('flowAlertList').match(/alert-A/g) || []).length, 1);
+  const before = f.html('flowAlertList');
+  f.frame(channel, 'C', {session: flowSession('C', {current_present: 99}), alert_item: {id: 'alert-C', task_id: 'task-C'}});
+  assert.equal(f.value('flowPresent'), '1');
+  assert.match(f.html('flowPreviewStage'), /base64,A/);
+  f.frame(channel, 'A', {alert_item: {id: 'foreign-alert', task_id: 'task-C'}});
+  assert.equal(f.html('flowAlertList'), before);
+});
+
+test('flow new start clears previous preview and alerts and retires every old channel callback', async () => {
+  const f = flowFixture(); const old = await f.start();
+  f.frame(old, 'A', {alert_item: {id: 'old-alert', task_id: 'task-A'}});
+  const stop = f.window.Workbench.stopFlow();
+  f.respond(1, flowSession('A', {status: 'stopped'})); await stop;
+  assert.match(f.html('flowPreviewStage'), /base64,A/);
+  assert.match(f.html('flowAlertList'), /old-alert/);
+  const current = await f.start('B');
+  assert.equal(old.closed, true);
+  assert.doesNotMatch(f.html('flowPreviewStage'), /base64,A/);
+  assert.doesNotMatch(f.html('flowAlertList'), /old-alert/);
+  f.frame(current, 'B', {session: flowSession('B', {current_present: 7})});
+  f.frame(old, 'B', {session: flowSession('B', {current_present: 99})});
+  f.status(old, flowSession('B', {status: 'failed'}));
+  old.handlers.onStatus?.('disconnected');
+  assert.equal(f.value('flowPresent'), '7');
+  assert.match(f.value('flowSessionStatus'), /统计中.*source-B/);
+  assert.equal(current.closed, false);
+});
+
+test('flow uses matching committed failure snapshots and cannot be resurrected by late frames', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  f.frame(channel, 'A');
+  f.status(channel, flowSession('B', {status: 'stopped'}));
+  assert.equal(channel.closed, false);
+  f.status(channel, flowSession('A', {status: 'failed', error_message: '摄像头连接中断', current_present: 8,
+    alerts: [{id: 'saved-hit', task_id: 'task-A', created_at: 1}]}));
+  assert.match(f.value('flowSessionStatus'), /失败.*摄像头连接中断/);
+  assert.equal(f.value('flowPresent'), '8');
+  assert.match(f.html('flowAlertList'), /saved-hit/);
+  assert.equal(channel.closed, true);
+  assert.equal(f.document.getElementById('btnStartFlow').classList.contains('d-none'), false);
+  f.frame(channel, 'A', {session: flowSession('A', {current_present: 99})});
+  assert.equal(f.value('flowPresent'), '8');
+});
+
+test('flow disables duplicate start and stop until the owned operation settles', async () => {
+  const f = flowFixture();
+  const start = f.window.Workbench.startFlow();
+  const duplicateStart = f.window.Workbench.startFlow();
+  assert.equal(f.requests.length, 1);
+  await duplicateStart;
+  assert.equal(f.document.getElementById('btnStartFlow').disabled, true);
+  f.respond(0, flowSession()); await start;
+  const stop = f.window.Workbench.stopFlow();
+  const duplicateStop = f.window.Workbench.stopFlow();
+  const startDuringStop = f.window.Workbench.startFlow();
+  assert.equal(f.requests.length, 2);
+  await duplicateStop; await startDuringStop;
+  assert.equal(f.document.getElementById('btnStopFlow').disabled, true);
+  f.respond(1, flowSession('A', {status: 'stopped'})); await stop;
+  assert.equal(f.document.getElementById('btnStartFlow').disabled, false);
+  assert.match(f.value('flowSessionStatus'), /已停止/);
+});
+
+test('flow old stop success or failure cannot repaint or unlock a new pending start', async () => {
+  for (const fail of [false, true]) {
+    const f = flowFixture(); const old = await f.start();
+    const stop = f.window.Workbench.stopFlow();
+    f.status(old, flowSession('A', {status: 'stopped'}));
+    const next = f.window.Workbench.startFlow();
+    if (fail) f.requests[1].reject(new Error('late stop failure'));
+    else f.respond(1, flowSession('A', {status: 'stopped', current_present: 99}));
+    await stop;
+    assert.equal(f.document.getElementById('btnStartFlow').disabled, true);
+    assert.notEqual(f.value('flowPresent'), '99');
+    assert.equal(f.toasts.some(args => String(args).includes('late stop failure')), false);
+    f.respond(2, flowSession('B')); await next;
+    assert.match(f.value('flowSessionStatus'), /统计中.*source-B/);
+  }
+});
+
+test('flow disconnect is unconfirmed, and reconnect checks its own session rather than global latest', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  channel.handlers.onStatus('connected');
+  f.frame(channel, 'A');
+  channel.handlers.onStatus('disconnected');
+  assert.match(f.value('flowSessionStatus'), /断开.*未确认停止/);
+  assert.equal(f.document.getElementById('btnStartFlow').classList.contains('d-none'), true);
+  channel.handlers.onStatus('connected');
+  assert.equal(f.requests[1].url, '/api/flow/status');
+  f.respond(1, {models: {}, latest_session: flowSession('B', {status: 'stopped', current_present: 99})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.value('flowPresent'), '1');
+  assert.match(f.value('flowSessionStatus'), /待确认/);
+  assert.equal(channel.closed, false);
+  f.status(channel, flowSession('A', {status: 'stopped', current_present: 6}));
+  assert.equal(f.value('flowPresent'), '6');
+  assert.match(f.value('flowSessionStatus'), /已停止/);
+  assert.equal(channel.closed, true);
+});
+
+test('flow reconnect uses a matching terminal HTTP snapshot when its terminal event was missed', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  channel.handlers.onStatus('disconnected');
+  channel.handlers.onStatus('connected');
+  f.respond(1, {models: {}, latest_session: flowSession('A', {status: 'failed', error_message: '摄像头读取失败'})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(f.value('flowSessionStatus'), /失败.*摄像头读取失败/);
+  assert.equal(channel.closed, true);
+});
+
+test('flow initial status cannot adopt another session or overwrite a later start', async () => {
+  const f = flowFixture();
+  f.window.Workbench.switchTab('flow');
+  const pendingStart = f.window.Workbench.startFlow();
+  f.respond(1, flowSession('A')); await pendingStart;
+  f.frame(f.channels[0], 'A', {session: flowSession('A', {current_present: 6})});
+  f.respond(0, {models: {}, latest_session: flowSession('B', {status: 'stopped', current_present: 99})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.value('flowPresent'), '6');
+  assert.match(f.value('flowSessionStatus'), /统计中.*source-A/);
+});
+
+test('flow fresher websocket snapshot invalidates an older in-flight reconnect HTTP snapshot', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  channel.handlers.onStatus('disconnected'); channel.handlers.onStatus('connected');
+  f.status(channel, flowSession('A', {current_present: 8}));
+  f.frame(channel, 'A', {session: flowSession('A', {current_present: 9})});
+  f.respond(1, {models: {}, latest_session: flowSession('A', {current_present: 1})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.value('flowPresent'), '9');
+});
+
+test('flow leaving and returning retires channel/status callbacks without restarting the server task', async () => {
+  const f = flowFixture(); const old = await f.start();
+  f.window.Workbench.switchTab('flow');
+  f.window.Workbench.switchTab('home');
+  f.respond(2, {items: []});
+  f.respond(1, {models: {}, latest_session: flowSession('A', {status: 'stopped', current_present: 99})});
+  f.frame(old, 'A', {session: flowSession('A', {current_present: 99})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(old.closed, true);
+  assert.equal(f.value('flowPresent'), '1');
+  f.window.Workbench.switchTab('flow');
+  assert.equal(f.channels.length, 2);
+  f.respond(3, {models: {}, latest_session: flowSession('A', {current_present: 5})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.value('flowPresent'), '5');
+  assert.equal(f.requests.filter(request => request.url === '/api/flow/start').length, 1);
+});
+
+test('flow does not treat absent metrics or an invalid stop response as a confirmed zero or stop', async () => {
+  const f = flowFixture();
+  const pending = f.window.Workbench.startFlow();
+  f.respond(0, flowSession('A', {current_present: null})); await pending;
+  assert.equal(f.value('flowPresent'), '—');
+  const stop = f.window.Workbench.stopFlow();
+  f.respond(1, flowSession('B', {status: 'stopped'})); await stop;
+  assert.match(f.value('flowSessionStatus'), /未确认停止/);
+  assert.equal(f.document.getElementById('btnStartFlow').classList.contains('d-none'), true);
+  assert.equal(f.document.getElementById('btnStopFlow').disabled, false);
+});
+
+test('flow real transport current auth failures clear private projection and block late callbacks', async () => {
+  for (const status of [401, 403]) {
+    const f = flowFixture({realTransport: true}); const channel = await f.start();
+    f.frame(channel, 'A', {alert_item: {id: 'private-alert', task_id: 'task-A'}});
+    const stop = f.window.Workbench.stopFlow();
+    f.respond(1, {detail: 'synthetic loss of access'}, status); await stop;
+    assert.doesNotMatch(f.html('flowAlertList'), /private-alert/);
+    assert.doesNotMatch(f.html('flowPreviewStage'), /base64,A/);
+    assert.match(f.value('flowSessionStatus'), /失效|无权/);
+    f.frame(channel, 'A', {session: flowSession('A', {current_present: 99})});
+    assert.notEqual(f.value('flowPresent'), '99');
+    const count = f.requests.length;
+    await f.window.Workbench.startFlow(); await f.window.Workbench.stopFlow();
+    assert.equal(f.requests.length, count);
+    f.flush(600);
+    assert.equal(f.window.location.href, status === 401 ? '/login' : '/workbench');
+  }
+});
+
+test('flow real transport old stop 401 cannot redirect or disable a later session', async () => {
+  const f = flowFixture({realTransport: true}); const old = await f.start();
+  const stop = f.window.Workbench.stopFlow();
+  f.status(old, flowSession('A', {status: 'stopped'}));
+  await f.start('B');
+  const toasts = [...f.toasts];
+  f.respond(1, {detail: 'late stop unauthorized'}, 401); await stop;
+  f.flush(600);
+  assert.equal(f.window.location.href, '/workbench');
+  assert.match(f.value('flowSessionStatus'), /统计中.*source-B/);
+  assert.deepEqual(f.toasts, toasts);
+});
+
+test('flow initial global status never adopts another session or fabricates evaluated zeroes', async () => {
+  const f = flowFixture();
+  f.window.Workbench.switchTab('flow');
+  assert.equal(f.value('flowPresent'), '—');
+  f.respond(0, {models: {}, latest_session: flowSession('other-operator', {status: 'stopped', current_present: 99})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.value('flowPresent'), '—');
+  assert.match(f.value('flowSessionStatus'), /未开始.*未知/);
+  assert.equal(f.channels.length, 0);
+});
+
+test('flow start failure retires only its own pending controls and allows an explicit retry', async () => {
+  const f = flowFixture();
+  const first = f.window.Workbench.startFlow();
+  f.requests[0].reject(new Error('synthetic camera failure')); await first;
+  assert.equal(f.document.getElementById('btnStartFlow').disabled, false);
+  assert.equal(f.channels.length, 0);
+  assert.equal(f.value('flowPresent'), '—');
+  assert.ok(f.toasts.some(args => args[0] === 'synthetic camera failure'));
+  await f.start('B');
+  assert.match(f.value('flowSessionStatus'), /统计中.*source-B/);
+});
+
+test('flow pending start resolves without reopening a departed view, and can be reconciled on return', async () => {
+  const f = flowFixture();
+  f.window.Workbench.switchTab('flow');
+  const start = f.window.Workbench.startFlow();
+  f.window.Workbench.switchTab('home');
+  f.respond(2, {items: []});
+  f.respond(1, flowSession('A')); await start;
+  f.respond(0, {models: {}, latest_session: flowSession('B', {status: 'stopped', current_present: 99})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.channels.length, 0);
+  assert.notEqual(f.value('flowPresent'), '99');
+  f.window.Workbench.switchTab('flow');
+  assert.equal(f.channels.length, 1);
+  f.respond(3, {models: {}, latest_session: flowSession('A', {status: 'stopped', current_present: 5})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(f.value('flowSessionStatus'), /已停止/);
+  assert.equal(f.value('flowPresent'), '5');
+  assert.equal(f.requests.filter(request => request.url === '/api/flow/start').length, 1);
+});
+
+test('flow rejects older observed frames and escapes capture markup without creating external images', async () => {
+  const f = flowFixture(); const channel = await f.start();
+  f.frame(channel, 'A', {observed_at: 20, session: flowSession('A', {current_present: 8}),
+    alert_item: {id: 'alert-safe', task_id: 'task-A', annotated_url: 'https://outside.invalid/image', created_at: 20}});
+  f.frame(channel, 'A', {observed_at: 10, session: flowSession('A', {current_present: 99})});
+  assert.equal(f.value('flowPresent'), '8');
+  const preview = f.html('flowPreviewStage');
+  f.frame(channel, 'A', {observed_at: 21, frame_b64: '\" onerror=\"bad'});
+  assert.equal(f.html('flowPreviewStage'), preview);
+  assert.doesNotMatch(f.html('flowAlertList'), /<img|outside.invalid/);
+});
+
+test('flow failed stop response preserves outcome and never announces normal completion', async () => {
+  const f = flowFixture(); await f.start();
+  const stop = f.window.Workbench.stopFlow();
+  f.respond(1, flowSession('A', {status: 'failed', error_message: 'unsafe internal path /private'})); await stop;
+  assert.match(f.value('flowSessionStatus'), /失败.*异常中断/);
+  assert.doesNotMatch(f.value('flowSessionStatus'), /private/);
+  assert.deepEqual(f.toasts.at(-1), ['本次统计异常结束，累计数据与告警已保留', 'warning']);
+});
+
 test('all templates/scripts have nonce-compatible actions and no inline event handlers', () => {
   const templateRoot = path.join(root,'app/templates');
   const files = fs.readdirSync(templateRoot, {recursive:true}).filter(x => x.endsWith('.html'));

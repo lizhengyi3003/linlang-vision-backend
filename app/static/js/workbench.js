@@ -9,6 +9,12 @@ window.Workbench = (function () {
     staticFiles: [],
     activeCameraTaskId: null,
     activeFlowSessionId: null,
+    flowView: null,
+    flowEpoch: 0,
+    flowOperation: null,
+    flowStatusSeq: 0,
+    flowChannelSeq: 0,
+    flowAuthRequest: null,
     agentImageFile: null,
     wsScreening: null,
     wsFlow: null,
@@ -96,7 +102,17 @@ window.Workbench = (function () {
     }
 
     if (tab === "home") loadHome();
-    if (tab === "flow") loadFlowStatus();
+    if (tab === "flow") {
+      if (state.activeFlowSessionId && !state.wsFlow) openFlowWS(true);
+      loadFlowStatus();
+    } else {
+      state.flowStatusSeq += 1;
+      closeFlowChannel();
+      if (state.activeFlowSessionId) {
+        state.flowView.connection = "paused";
+        state.flowView.awaitingSnapshot = true;
+      }
+    }
     if (tab === "history") loadHistory();
     if (tab === "agent") loadAgentHistory();
   }
@@ -314,11 +330,127 @@ window.Workbench = (function () {
   }
 
   // ==================== FR-04 人流统计 ====================
+  function closeFlowChannel() {
+    // Retire callbacks before close(): even a synchronous onclose is now stale.
+    state.flowChannelSeq += 1;
+    const channel = state.wsFlow;
+    state.wsFlow = null;
+    if (channel) channel.close();
+  }
+
+  function isCurrentFlowRequest(request) {
+    if (state.flowAuthRequest) return state.flowAuthRequest === request;
+    if (request.epoch !== state.flowEpoch || request.view !== state.flowView) return false;
+    return request.kind === "status"
+      ? request.seq === state.flowStatusSeq && request.tab === state.tab
+      : state.flowOperation === request;
+  }
+
+  function rejectFlowAccess(err, request) {
+    if (err.status !== 401 && err.status !== 403) return false;
+    // Keep just this current 401's delayed apiFetch redirect alive while retiring
+    // every other operation/channel. Old requests cannot acquire this authority.
+    state.flowAuthRequest = request;
+    state.flowEpoch += 1;
+    state.flowStatusSeq += 1;
+    state.flowOperation = null;
+    state.activeFlowSessionId = null;
+    state.flowView = null;
+    closeFlowChannel();
+    document.getElementById("flowPreviewStage").innerHTML = "<span>访问已失效，画面已清除</span>";
+    document.getElementById("flowAlertList").innerHTML = "";
+    renderFlowMetrics();
+    document.getElementById("flowSessionStatus").textContent = err.status === 401
+      ? "登录状态已失效，统计结果已清除，请重新登录"
+      : "当前账号无权访问人流统计，统计结果已清除";
+    return true;
+  }
+
+  function matchesFlowSession(view, session) {
+    return Boolean(view && session && session.id === view.session.id
+      && session.task_id === view.session.task_id);
+  }
+
+  function renderFlowMetrics() {
+    const view = state.flowView;
+    const sess = view ? view.session : {};
+    const metric = value => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : "—";
+    document.getElementById("flowPresent").textContent = metric(sess.current_present);
+    document.getElementById("flow10m").textContent = metric(sess.count_10m);
+    document.getElementById("flow30m").textContent = metric(sess.count_30m);
+    document.getElementById("flow60m").textContent = metric(sess.count_60m);
+    document.getElementById("flowAlertCount").textContent = `${metric(sess.alert_count)} 次`;
+    const running = Boolean(view && sess.status === "running");
+    const busy = Boolean(state.flowOperation);
+    document.getElementById("btnStartFlow").classList.toggle("d-none", running);
+    document.getElementById("btnStopFlow").classList.toggle("d-none", !running);
+    document.getElementById("btnStartFlow").disabled = busy || Boolean(state.flowAuthRequest);
+    document.getElementById("btnStopFlow").disabled = busy || Boolean(state.flowAuthRequest);
+    document.getElementById("flowCameraSource").disabled = busy || running || Boolean(state.flowAuthRequest);
+    const label = document.getElementById("flowSessionStatus");
+    if (state.flowAuthRequest) return;
+    const source = sess.camera_source || "摄像头来源";
+    if (state.flowOperation?.kind === "start") label.textContent = "正在启动统计，请勿重复操作";
+    else if (state.flowOperation?.kind === "stop") label.textContent = `正在请求停止（尚未确认）· ${source}`;
+    else if (!view) label.textContent = "未开始统计（数据未知）";
+    else if (sess.status === "failed") {
+      const safeErrors = ["摄像头连接中断", "摄像头读取失败", "人流统计处理失败，请检查模型或输入",
+        "服务退出，人流统计中断", "人流统计工作线程启动失败"];
+      const reason = safeErrors.includes(sess.error_message) ? sess.error_message : "人流统计异常中断";
+      label.textContent = `统计失败（已结束）· ${reason} · ${source}`;
+    } else if (sess.status === "stopped") label.textContent = `上次结果（已停止）· ${source}`;
+    else if (view.connection === "disconnected") label.textContent = `连接已断开，未确认停止（保留上次数据）· ${source}`;
+    else if (view.awaitingSnapshot) label.textContent = `本次状态待确认，未确认停止（保留上次数据）· ${source}`;
+    else label.textContent = `统计中 · ${source}`;
+  }
+
+  function renderFlowAlerts(view, items) {
+    for (const item of items) {
+      if (item && item.id && item.task_id === view.session.task_id) view.alerts.set(item.id, item);
+    }
+    const alerts = [...view.alerts.values()].sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, 20);
+    view.alerts = new Map(alerts.map(item => [item.id, item]));
+    document.getElementById("flowAlertList").innerHTML = alerts.length ? alerts.map(item => {
+      const url = typeof item.annotated_url === "string" && item.annotated_url.startsWith("/api/files/")
+        ? item.annotated_url : "";
+      return `<div class="border border-danger rounded p-2 mb-2 d-flex align-items-center justify-content-between gap-2 bg-danger-subtle">
+        <div class="d-flex align-items-center gap-2">
+          ${url ? `<img src="${escapeHtml(url)}" class="thumb-img" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([url, "人流告警抓拍"]))}" />` : ""}
+          <div><div class="fw-bold text-danger">检出「周sir」</div><div class="text-muted">${fmtTime(item.created_at)}</div></div>
+        </div>
+        <button class="btn btn-danger btn-sm" data-app-click="Workbench.pushToOffice" data-app-args="${escapeHtml(JSON.stringify([item.id]))}">一键推送办通</button>
+      </div>`;
+    }).join("") : "暂无本次告警抓拍";
+  }
+
+  function applyFlowSnapshot(view, session) {
+    if (state.flowView !== view || !matchesFlowSession(view, session)
+        || !["running", "stopped", "failed"].includes(session.status)
+        || view.session.status !== "running") return false;
+    state.flowStatusSeq += 1; // A newer channel snapshot beats an older HTTP read.
+    view.session = {...view.session, ...session};
+    view.awaitingSnapshot = false;
+    view.connection = "connected";
+    if (Array.isArray(session.alerts)) renderFlowAlerts(view, session.alerts);
+    if (session.status !== "running") {
+      state.activeFlowSessionId = null;
+      if (state.flowOperation?.kind === "stop" && state.flowOperation.view === view) state.flowOperation = null;
+      closeFlowChannel();
+    }
+    renderFlowMetrics();
+    return true;
+  }
+
   async function loadFlowStatus() {
+    if (state.flowAuthRequest || state.flowOperation?.kind === "start") return;
+    const request = {kind: "status", epoch: state.flowEpoch, view: state.flowView,
+      seq: ++state.flowStatusSeq, tab: state.tab};
+    renderFlowMetrics();
     try {
-      const data = await apiFetch("/api/flow/status");
-      const yunet = data.models.yunet || {};
-      const yolo = (data.models.modes || {}).flow || {};
+      const data = await apiFetch("/api/flow/status", {}, () => isCurrentFlowRequest(request));
+      if (!isCurrentFlowRequest(request)) return;
+      const yunet = data.models?.yunet || {};
+      const yolo = data.models?.modes?.flow || {};
       const yb = document.getElementById("flowYunetBadge");
       yb.className = `badge py-2 px-3 ${yunet.ready ? "bg-success" : "bg-warning text-dark"}`;
       yb.textContent = yunet.label || "YuNet 未就绪";
@@ -326,90 +458,141 @@ window.Workbench = (function () {
       xb.className = `badge py-2 px-3 ${yolo.ready ? "bg-primary" : "bg-warning text-dark"}`;
       xb.textContent = yolo.ready ? `嫌疑人模型：${yolo.tier}（${yolo.version_name}）` : `嫌疑人模型未就绪：${yolo.tier || "YOLO11n"}`;
 
-      if (data.latest_session) {
-        renderFlowMetrics(data.latest_session);
-      }
+      // latest_session is global. Never adopt another operator/session's result.
+      if (!applyFlowSnapshot(request.view, data.latest_session)) renderFlowMetrics();
     } catch (err) {
+      if (!isCurrentFlowRequest(request)) return;
+      if (rejectFlowAccess(err, request)) return;
+      if (request.view && state.activeFlowSessionId) {
+        request.view.awaitingSnapshot = true;
+        renderFlowMetrics();
+      }
       showToast(err.message, "danger");
     }
   }
 
-  function renderFlowMetrics(sess) {
-    document.getElementById("flowPresent").textContent = sess.current_present ?? 0;
-    document.getElementById("flow10m").textContent = sess.count_10m ?? 0;
-    document.getElementById("flow30m").textContent = sess.count_30m ?? 0;
-    document.getElementById("flow60m").textContent = sess.count_60m ?? 0;
-    document.getElementById("flowAlertCount").textContent = `${sess.alert_count ?? 0} 次`;
-    document.getElementById("flowSessionStatus").textContent =
-      sess.status === "running" ? `统计中 · ${sess.camera_source}` : `上次结果（已停止）· ${sess.camera_source}`;
-  }
-
   async function startFlow() {
+    if (state.flowAuthRequest || state.flowOperation || state.activeFlowSessionId) return;
     const src = document.getElementById("flowCameraSource").value.trim();
     if (!src) {
       showToast("请填写摄像头来源", "warning");
       return;
     }
+    const request = {kind: "start", epoch: ++state.flowEpoch, view: state.flowView, tab: state.tab};
+    state.flowStatusSeq += 1;
+    state.flowOperation = request;
+    renderFlowMetrics();
     try {
       const sess = await apiFetch("/api/flow/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ camera_source: src, open_stream: true }),
-      });
-      state.activeFlowSessionId = sess.id;
-      document.getElementById("btnStartFlow").classList.add("d-none");
-      document.getElementById("btnStopFlow").classList.remove("d-none");
-      renderFlowMetrics(sess);
-      openFlowWS();
-      showToast("已开始人流统计与嫌疑人实时监测", "success");
+      }, () => isCurrentFlowRequest(request));
+      if (!isCurrentFlowRequest(request)) return;
+      if (!sess || typeof sess.id !== "string" || !sess.id || typeof sess.task_id !== "string"
+          || !sess.task_id || !["running", "stopped", "failed"].includes(sess.status)) {
+        throw new Error("启动响应无效，请确认服务状态后再操作");
+      }
+      closeFlowChannel();
+      state.flowOperation = null;
+      state.flowView = {session: sess, alerts: new Map(), connection: "connecting", awaitingSnapshot: false};
+      state.activeFlowSessionId = sess.status === "running" ? sess.id : null;
+      document.getElementById("flowPreviewStage").innerHTML = "<span>等待本次统计画面</span>";
+      renderFlowAlerts(state.flowView, Array.isArray(sess.alerts) ? sess.alerts : []);
+      renderFlowMetrics();
+      if (state.tab === request.tab) openFlowWS();
+      else state.flowView.awaitingSnapshot = true;
+      if (state.activeFlowSessionId) showToast("已开始人流统计与嫌疑人实时监测", "success");
     } catch (err) {
+      if (!isCurrentFlowRequest(request)) return;
+      if (rejectFlowAccess(err, request)) return;
       showToast(err.message, "danger");
+    } finally {
+      if (state.flowOperation === request) {
+        state.flowOperation = null;
+        renderFlowMetrics();
+      }
     }
   }
 
   async function stopFlow() {
-    if (!state.activeFlowSessionId) return;
+    if (state.flowAuthRequest || state.flowOperation || !state.activeFlowSessionId) return;
+    const view = state.flowView;
+    const request = {kind: "stop", epoch: state.flowEpoch, view};
+    state.flowStatusSeq += 1;
+    state.flowOperation = request;
+    renderFlowMetrics();
     try {
-      const sess = await apiFetch(`/api/flow/${state.activeFlowSessionId}/stop`, { method: "POST" });
-      state.activeFlowSessionId = null;
-      document.getElementById("btnStartFlow").classList.remove("d-none");
-      document.getElementById("btnStopFlow").classList.add("d-none");
-      closeChannelIf("wsFlow");
-      renderFlowMetrics(sess);
-      showToast("已停止人流统计，累计数据与告警已保留", "info");
+      const sess = await apiFetch(`/api/flow/${encodeURIComponent(view.session.id)}/stop`, { method: "POST" },
+        () => isCurrentFlowRequest(request));
+      if (!isCurrentFlowRequest(request)) return;
+      if (!matchesFlowSession(view, sess) || !["stopped", "failed"].includes(sess.status)) {
+        throw new Error("本次停止尚未确认，请稍后重试停止");
+      }
+      applyFlowSnapshot(view, sess);
+      showToast(sess.status === "failed" ? "本次统计异常结束，累计数据与告警已保留"
+        : "已停止人流统计，累计数据与告警已保留", sess.status === "failed" ? "warning" : "info");
     } catch (err) {
+      if (!isCurrentFlowRequest(request)) return;
+      if (rejectFlowAccess(err, request)) return;
+      view.awaitingSnapshot = true;
       showToast(err.message, "danger");
+    } finally {
+      if (state.flowOperation === request) {
+        state.flowOperation = null;
+        renderFlowMetrics();
+      }
     }
   }
 
-  function openFlowWS() {
-    closeChannelIf("wsFlow");
-    state.wsFlow = connectChannelWS("/ws/flow", state.wsToken, {
+  function openFlowWS(needsSnapshot = false) {
+    const view = state.flowView;
+    if (!state.activeFlowSessionId || !view || state.flowAuthRequest) return;
+    closeFlowChannel();
+    const seq = state.flowChannelSeq;
+    const epoch = state.flowEpoch;
+    const isCurrent = () => !state.flowAuthRequest && state.flowView === view
+      && state.flowEpoch === epoch && state.flowChannelSeq === seq && Boolean(state.activeFlowSessionId);
+    view.awaitingSnapshot = needsSnapshot;
+    let disconnected = false;
+    const channel = connectChannelWS("/ws/flow", state.wsToken, {
+      onStatus(status) {
+        if (!isCurrent()) return;
+        if (status === "disconnected") {
+          disconnected = true;
+          state.flowStatusSeq += 1;
+          view.connection = "disconnected";
+          view.awaitingSnapshot = true;
+        } else if (status === "connected") {
+          view.connection = "connected";
+          if (disconnected) {
+            disconnected = false;
+            view.awaitingSnapshot = true;
+            loadFlowStatus();
+          }
+        }
+        renderFlowMetrics();
+      },
       onMessage(msg) {
-        if (msg.type === "flow_frame" && msg.data) {
+        if (!isCurrent() || !msg.data) return;
+        if (msg.type === "flow_status") {
+          if (!applyFlowSnapshot(view, msg.data.latest_session)) renderFlowMetrics();
+        } else if (msg.type === "flow_frame" && !view.awaitingSnapshot && matchesFlowSession(view, msg.data.session)
+            && msg.data.session.status === "running") {
           const d = msg.data;
-          if (d.session) renderFlowMetrics(d.session);
-          if (d.frame_b64) {
-            document.getElementById("flowPreviewStage").innerHTML = `<img src="${d.frame_b64}" alt="人流实时画面" />`;
+          if (Number.isFinite(d.observed_at) && Number.isFinite(view.observedAt) && d.observed_at < view.observedAt) return;
+          if (Number.isFinite(d.observed_at)) view.observedAt = d.observed_at;
+          applyFlowSnapshot(view, d.session);
+          if (typeof d.frame_b64 === "string" && /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(d.frame_b64)) {
+            document.getElementById("flowPreviewStage").innerHTML = `<img src="${escapeHtml(d.frame_b64)}" alt="人流实时画面" />`;
           }
-          if (d.alert_item) {
-            const box = document.getElementById("flowAlertList");
-            const el = document.createElement("div");
-            el.className = "border border-danger rounded p-2 mb-2 d-flex align-items-center justify-content-between gap-2 bg-danger-subtle";
-            el.innerHTML = `
-              <div class="d-flex align-items-center gap-2">
-                ${d.alert_item.annotated_url ? `<img src="${d.alert_item.annotated_url}" class="thumb-img" data-app-click="Workbench.previewImage" data-app-args="${escapeHtml(JSON.stringify([d.alert_item.annotated_url, "人流告警抓拍"]))}" />` : ""}
-                <div>
-                  <div class="fw-bold text-danger">检出「周sir」</div>
-                  <div class="text-muted">${fmtTime(d.alert_item.created_at)}</div>
-                </div>
-              </div>
-              <button class="btn btn-danger btn-sm" data-app-click="Workbench.pushToOffice" data-app-args="${escapeHtml(JSON.stringify([d.alert_item.id]))}">一键推送办通</button>`;
-            box.prepend(el);
-          }
+          if (d.alert_item) renderFlowAlerts(view, [d.alert_item]);
         }
       },
     });
+    // Synchronous fixtures/error callbacks can retire the view while opening.
+    if (isCurrent()) state.wsFlow = channel;
+    else channel.close();
   }
 
   // ==================== FR-05 筛查历史 ====================
