@@ -362,7 +362,7 @@ window.AdminApp = (function () {
           : `<span class="badge bg-warning text-dark">${v.file_exists === false ? "缺失" : "状态未知"}</span>`}</td>
         <td>${names.length ? escapeHtml(names.join("、")) : `<span class="text-muted">未绑定</span>`}</td>
         <td>
-          <fieldset class="mb-2"><legend class="visually-hidden">为 ${escapeHtml(v.version_name)} 选择生效模式</legend>
+          <fieldset class="mb-2 position-relative"><legend class="visually-hidden">为 ${escapeHtml(v.version_name)} 选择生效模式</legend>
             ${options.map(([mode, name], optionIndex) => {
               const id = `model-mode-${generation}-${index}-${optionIndex}`;
               return `<div class="form-check"><input type="checkbox" class="form-check-input" id="${id}" value="${mode}" data-model-version="${escapeHtml(v.id)}"${available ? "" : " disabled"} />

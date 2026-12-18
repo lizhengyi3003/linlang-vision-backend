@@ -1044,6 +1044,21 @@ test('model picker template explains tier scope and preserves native status, ref
   }
 });
 
+test('model picker fieldsets contain visually hidden legends without removing accessible names', async () => {
+  const f=modelPickerFixture();
+  await f.init([modelVersion('n1'),modelVersion('n2',{active_modes:['flow'],is_active:true}),
+    modelVersion('l1',{tier:'YOLO11l'}),modelVersion('l2',{tier:'YOLO11l',file_exists:false})]);
+  const groups=[...f.html().matchAll(/<fieldset\b([^>]*)>([\s\S]*?)<\/fieldset>/g)];
+  assert.equal(groups.length,4);
+  for(const [,attrs,content] of groups){
+    assert.match(attrs,/class="[^"]*\bposition-relative\b[^"]*"/);
+    assert.match(content,/<legend class="visually-hidden">为 [^<]+ 选择生效模式<\/legend>/);
+    assert.doesNotMatch(attrs,/\bhidden\b|overflow/);
+  }
+  const bootstrapCSS=fs.readFileSync(path.join(root,'app/static/vendor/bootstrap.min.css'),'utf8');
+  assert.match(bootstrapCSS,/\.position-relative\{position:relative!important\}/);
+});
+
 test('all templates/scripts have nonce-compatible actions and no inline event handlers', () => {
   const templateRoot = path.join(root,'app/templates');
   const files = fs.readdirSync(templateRoot, {recursive:true}).filter(x => x.endsWith('.html'));
