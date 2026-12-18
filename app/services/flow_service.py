@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from contextlib import nullcontext
@@ -382,7 +383,8 @@ class FlowService:
             {
                 "id": item.id,
                 "task_id": item.task_id,
-                "item_label": item.item_label,
+                "item_label": (item.item_label.replace(row.camera_source, data["camera_source"])
+                               if row.camera_source else item.item_label),
                 "annotated_url": f"/api/files/{item.annotated_path}" if item.annotated_path else "",
                 "pushed_to_office": item.pushed_to_office,
                 "created_at": item.created_at,
@@ -390,6 +392,22 @@ class FlowService:
             for item in items
         ]
         return data
+
+    def owned_session(self, actor: AuthUser, session_id: str) -> dict[str, Any] | None:
+        """Read one exact owned snapshot; missing/foreign IDs share the same absence result.
+
+        The explicit read transaction keeps the task outcome and bounded alert list
+        in the same SQLite snapshot. No commands, broadcasts or global fallback.
+        """
+        if not isinstance(session_id, str) or re.fullmatch(r"[0-9a-f]{32}", session_id) is None:
+            raise ValueError("人流统计会话编号无效")
+        with self.db.read_session() as db:
+            db.connection().exec_driver_sql("BEGIN")
+            row = db.scalar(select(FlowSession).where(
+                FlowSession.id == session_id,
+                FlowSession.operator_id == actor.id,
+            ))
+            return None if row is None else self._session_snapshot(db, row)
 
     def latest_session(self) -> dict[str, Any] | None:
         with self.db.read_session() as db:
