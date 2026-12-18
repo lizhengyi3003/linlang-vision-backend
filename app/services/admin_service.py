@@ -36,7 +36,6 @@ from app.services.security_service import AuthUser, SecurityService
 from app.services.vision_service import VisionService
 
 VALID_ROLES = {"admin", "officer"}
-VALID_MODES = {"static_image", "video_file", "lan_camera", "flow"}
 
 
 class AdminService:
@@ -576,17 +575,18 @@ class AdminService:
     def list_model_versions(self) -> list[dict[str, Any]]:
         with self.db.read_session() as db:
             rows = db.scalars(select(ModelVersion).order_by(ModelVersion.tier.asc(), ModelVersion.created_at.desc())).all()
+        bindings = self.vision.active_model_bindings(rows)
         out = []
         for r in rows:
-            p = Path(r.file_path)
+            active_modes = [mode for mode, version in bindings.items() if version.id == r.id]
             out.append({
                 "id": r.id,
                 "tier": r.tier,
                 "version_name": r.version_name,
                 "file_path": r.file_path,
-                "file_exists": p.is_file() and p.stat().st_size > 0,
-                "active_modes": [m.strip() for m in r.active_modes.split(",") if m.strip()],
-                "is_active": r.is_active,
+                "file_exists": self.vision.model_file_available(r.file_path),
+                "active_modes": active_modes,
+                "is_active": bool(active_modes),
                 "notes": r.notes,
                 "created_at": r.created_at,
             })
@@ -663,33 +663,27 @@ class AdminService:
     ) -> dict[str, Any]:
         """FR-13：切换生效权重；指定文件不可用时拒绝切换并保持原权重。"""
         with self.db.session() as db:
+            # Read/modify every affected binding under one SQLite writer transaction.
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             target = db.get(ModelVersion, version_id)
             if target is None:
                 raise ValueError("模型版本不存在")
-            p = Path(target.file_path)
-            if not p.is_file() or p.stat().st_size == 0:
-                raise ValueError(f"权重文件不可用或不存在，拒绝切换：{target.file_path}")
+            assigned_modes = self.vision.validate_mode_assignment(target.tier, modes)
+            self.vision.prepare_model_version(target)
 
-            if modes is None:
-                assigned_modes = (
-                    ["lan_camera", "flow"] if target.tier == "YOLO11n" else ["static_image", "video_file"]
-                )
-            else:
-                assigned_modes = [m for m in modes if m in VALID_MODES]
-                if not assigned_modes:
-                    raise ValueError("请至少指定一个有效生效模式")
-
-            # 移除其它版本中与本次冲突的模式绑定，同档位旧版本取消 is_active
-            others = db.scalars(select(ModelVersion).where(ModelVersion.id != target.id)).all()
+            # A partial activation transfers only selected modes, preserving each other owner.
+            others = db.scalars(select(ModelVersion).where(
+                ModelVersion.id != target.id, ModelVersion.tier == target.tier,
+            )).all()
             for other in others:
-                cur_modes = [m.strip() for m in other.active_modes.split(",") if m.strip()]
+                cur_modes = self.vision.declared_model_modes(other)
                 remaining = [m for m in cur_modes if m not in assigned_modes]
-                other.active_modes = ",".join(remaining)
-                if other.tier == target.tier or not remaining:
-                    if other.tier == target.tier:
-                        other.is_active = False
+                if remaining != cur_modes:
+                    other.active_modes = ",".join(remaining)
+                    other.is_active = bool(remaining)
 
-            target.active_modes = ",".join(assigned_modes)
+            target_modes = set(self.vision.declared_model_modes(target)) | set(assigned_modes)
+            target.active_modes = ",".join(mode for mode in self.vision.modes_for_tier(target.tier) if mode in target_modes)
             target.is_active = True
 
             self.db.record_audit(
@@ -701,7 +695,7 @@ class AdminService:
                 detail={"tier": target.tier, "modes": assigned_modes},
             )
 
-        self.vision.invalidate_cache()
+        # Existing tasks retain their selected model info and cached instance.
         return self.vision.model_status_summary()
 
     # --- 系统名称与图标动态配置 ---
