@@ -330,7 +330,8 @@ class DiscoverySession:
                       for a in items), "artifact_list")
         _need(len({a["id"] for a in items}) == len(items)
               and len({a["name"] for a in items}) == len(items), "artifact_ambiguous")
-        matches = [a for a in items if a["name"] == f"backend-{r.source_sha}-{r.run_id}-{r.attempt}"]
+        expected_name = f"backend-{r.source_sha}-{r.run_id}-{r.attempt}"
+        matches = [a for a in items if a["name"] == expected_name]
         _need(len(matches) == 1, "artifact_ambiguous")
         a = matches[0]
         _need(type(a.get("digest")) is str
@@ -339,7 +340,7 @@ class DiscoverySession:
         exact = self._get(f"/actions/artifacts/{a['id']}")
         _need(exact == a, "metadata_changed")
         try:
-            vr._artifact(exact, selection, *bounds[:2], self._checkpoint())
+            vr._artifact(exact, selection, expected_name, *bounds[:2], self._checkpoint())
         except DiscoveryError:
             raise
         except Exception:

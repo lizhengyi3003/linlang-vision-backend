@@ -1,0 +1,65 @@
+{% extends "admin/base_admin.html" %}
+{% block title %}聊天审计 - {{ sys_cfg.system_name }}{% endblock %}
+
+{% block admin_content %}
+<div class="mb-3">
+  <h4 class="fw-bold mb-1">聊天审计（只读）</h4>
+  <div class="small text-muted">覆盖缉私办通全部文本、图片、表情、告警抓拍与系统提示 · 不可删除、不可代发 · 每次查询均留痕审计</div>
+</div>
+
+<div class="panel-card p-3 mb-3">
+  <div class="row g-2 align-items-end">
+    <div class="col-md-2">
+      <label class="form-label small mb-1">发送人</label>
+      <input type="text" id="auditSender" class="form-control form-control-sm" placeholder="用户名" />
+    </div>
+    <div class="col-md-2">
+      <label class="form-label small mb-1">消息类型</label>
+      <select id="auditType" class="form-select form-select-sm">
+        <option value="">全部类型</option>
+        <option value="text">文本</option>
+        <option value="image">图片</option>
+        <option value="emoji">表情</option>
+        <option value="alert">告警抓拍</option>
+        <option value="system">系统提示</option>
+      </select>
+    </div>
+    <div class="col-md-3">
+      <label class="form-label small mb-1">关键词</label>
+      <input type="text" id="auditKeyword" class="form-control form-control-sm" placeholder="检索文本与告警说明" />
+    </div>
+    <div class="col-md-2">
+      <label class="form-label small mb-1">开始时间</label>
+      <input type="datetime-local" id="auditStart" class="form-control form-control-sm" />
+    </div>
+    <div class="col-md-2">
+      <label class="form-label small mb-1">结束时间</label>
+      <input type="datetime-local" id="auditEnd" class="form-control form-control-sm" />
+    </div>
+    <div class="col-md-1">
+      <button class="btn btn-primary btn-sm w-100" data-app-click="AdminApp.queryChatAudit" data-app-args="[]">检索</button>
+    </div>
+  </div>
+</div>
+
+<div class="panel-card p-3">
+  <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0 small">
+      <thead class="table-light">
+        <tr>
+          <th>时间</th>
+          <th>发送人</th>
+          <th>类型</th>
+          <th>内容 / 文件</th>
+          <th>告警标识</th>
+        </tr>
+      </thead>
+      <tbody id="chatAuditBody"></tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block admin_js %}
+<script nonce="{{ csp_nonce }}">document.addEventListener("DOMContentLoaded", () => AdminApp.queryChatAudit());</script>
+{% endblock %}

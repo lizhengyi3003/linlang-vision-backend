@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}登录 - {{ sys_cfg.system_name }}{% endblock %}
+{% block header %}{% endblock %}
+{% block footer %}{% endblock %}
+
+{% block content %}
+<div class="login-page">
+  <main class="login-shell">
+    <section class="login-visual" aria-label="临澜港工作台介绍">
+      <div class="login-brand">
+        {% if sys_cfg.icon_url %}
+        <img src="{{ sys_cfg.icon_url }}" alt="" class="login-brand-icon" />
+        {% else %}
+        <span class="login-brand-mark" aria-hidden="true"><svg class="ui-icon" aria-hidden="true"><use href="#icon-harbor"></use></svg></span>
+        {% endif %}
+        <div class="login-brand-copy">
+          <strong>{{ sys_cfg.system_name }}</strong>
+          <span>LINLANG · WORKBENCH</span>
+        </div>
+      </div>
+      <div class="login-intro">
+        <div class="login-kicker">港区协同 · 智能研判</div>
+        <h1>让现场信息<br />清晰汇聚</h1>
+        <p>统一工作入口，按授权访问筛查、办通与运行管理功能。</p>
+      </div>
+      <div class="login-visual-footer" aria-hidden="true">
+        <span>分区工作台</span>
+        <span>状态清晰可见</span>
+        <span>操作留痕审计</span>
+      </div>
+    </section>
+    <section class="login-pane" aria-label="账号登录">
+      <div class="login-card">
+        <div class="login-heading">
+          <div class="login-icon" aria-hidden="true"><svg class="ui-icon" aria-hidden="true"><use href="#icon-shield"></use></svg></div>
+          <div class="login-eyebrow">SECURE ACCESS</div>
+          <h2>欢迎登录</h2>
+          <p class="login-subtitle">仅受邀且启用账号可登录</p>
+        </div>
+        <div id="loginAlert" class="alert alert-danger d-none py-2 small" role="alert"></div>
+        <form id="loginForm">
+          <div class="mb-3">
+            <label for="username" class="form-label small fw-semibold">用户名</label>
+            <input type="text" id="username" class="form-control" placeholder="请输入受录用户名" autocomplete="username" required />
+          </div>
+          <div class="mb-3">
+            <label for="password" class="form-label small fw-semibold">密码</label>
+            <input type="password" id="password" class="form-control" placeholder="请输入密码" autocomplete="current-password" required />
+          </div>
+          <button type="submit" id="loginBtn" class="btn btn-primary w-100 py-2 fw-semibold">登录工作台</button>
+        </form>
+        <div class="login-foot">
+          {{ sys_cfg.workbench_footer }} {{ workbench_version }} · 所有登录与关键操作均留痕审计
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script nonce="{{ csp_nonce }}">
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const alertEl = document.getElementById("loginAlert");
+  const btn = document.getElementById("loginBtn");
+  alertEl.classList.add("d-none");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({
+        username: document.getElementById("username").value.trim(),
+        password: document.getElementById("password").value,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      alertEl.textContent = data.detail || "登录失败";
+      alertEl.classList.remove("d-none");
+      return;
+    }
+    window.location.href = "/";
+  } catch (err) {
+    alertEl.textContent = "网络连接异常，请检查服务状态";
+    alertEl.classList.remove("d-none");
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+{% endblock %}

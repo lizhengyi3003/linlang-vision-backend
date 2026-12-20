@@ -2,6 +2,12 @@
 
 FastAPI、SQLite、人脸和物体模型加载及 DeepSeek Harness（DSH）桥接。前端由独立仓库发布。后端 API 和私有的 `/_internal/health` 按既有部署配置提供服务。
 
+## 独立服务端 UI 应用
+
+本仓另含训练固定 `e7fc07c` 来源的 `app.py` + `app/`，提供 FastAPI/Jinja 页面与 Tornado WebSocket。它使用独立 data/workspace/venv 和新 DB，保留上述旧后端。入口为 `python app.py`，生产配置、两服务反代、nonce CSP、模型缺失边界和独立 `app-<SHA>-<run>-<attempt>` 制品合同见 [docs/framework.md](docs/framework.md)。旧35源码制品协议继续保留；源码/CI完成不等于生产已切换。
+
+v11 可在 Linux 主机上启用 [systemd 用户级自动发布与回滚](docs/v11-host-pull.md)。主机按当前 main 的成功 push 选取同一次 CI 的 app 制品。控制程序独立安装，默认不会随仓库提交运行。下文的旧后端发布限制继续适用于 `linlang-vision.service`。
+
 ## 本地检查
 
 使用 Python 3.12 和 Node.js 24.19.0。以下命令可在 Ubuntu 24.04 的独立检出中复现 CI。Python 测试使用临时 SQLite 或模拟运行时，Node 测试覆盖 DSH 桥接和 provider 边界。GPU、模型权重和 DSH npm 安装由生产运行环境提供。
@@ -13,6 +19,7 @@ python -m pip install -r requirements-ci.txt
 bash -n scripts/run.sh
 APP_DATA_DIR="$(mktemp -d)" VISION_DEVICE=cpu python -m unittest discover -s tests -v
 node --test runtime/dsh/*.test.mjs
+node --test tests/test_app_public.mjs
 ```
 
 HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.12 venv 为准。依赖清单见 `requirements-vm.lock` 和 `runtime/dsh/package-lock.json`。全新环境单独创建 venv、安装与现场 GPU 运行时兼容的锁定依赖、在 `runtime/dsh` 运行 `npm ci`，按 `scripts/fetch_models.py --help` 取得清单内的模型，再从 `.env.example` 创建本地配置。仅在新建隔离数据目录、确认目标配置后，才可执行 `python -m backend.cli migrate` 初始化至该源码的迁移 head。现有生产实例由部署方维护，不能把本地初始化命令当作生产升级授权。`scripts/run.sh` 会先执行迁移；不得为了预检导入或运行候选配置、Alembic 或该脚本，以免隐式修改生产数据库。
@@ -31,7 +38,7 @@ HOME 生产环境以部署方现场验证的 GPU-P、CUDA 运行时和 Python 3.
 
 受信消费者须在制品之外固定已审 workflow blob，并从精确 attempt API 核实 `check`、`pack` 均在同一完整 attempt 成功；缺失或不合法的 `job.run_attempt` 必须拒绝。ZIP 字节摘要同时匹配受信 selection 与 GitHub artifact API 的 digest，manifest、tar checksum、PAX 和逐文件 Git blob 是不同层的一致性检查，不能仅靠同包内的自报值证明来源。完整协议见 [源码制品协议](docs/release-artifact-protocol.md)。
 
-**后端自动部署目前暂停，仓库 runner 已退出。** 当前 workflow 没有 self-hosted 部署 job，`check`、`pack` 成功也不会更新 HOME。不要按旧说明重注册 runner、手动重试旧部署 job 或直接执行部署脚本来恢复自动发布。
+**旧后端的自动部署目前暂停，仓库 runner 已退出。** 当前 workflow 没有 self-hosted 部署 job，`check`、`pack` 成功也不会更新 HOME。不要按旧说明重注册 runner、手动重试旧部署 job 或直接执行部署脚本来恢复自动发布。
 
 [纯核验库](docs/release-verifier.md) 与 [C1 I/O helper](docs/home-release-runtime.md) 已合入源码；这不表示它们已安装 HOME、已接入运行服务或已恢复自动部署。核验库与 helper 属于受信控制侧，须由应用候选之外批准的控制源码单独 pin 和安装，不能混入应用 tar 后自行更新信任根。应用归档按候选 Git tree 的白名单取完整集合；35 个应用文件只是当前基线快照，不是永久协议数量。
 
@@ -56,3 +63,8 @@ main 提交、成功制品、已应用迁移与当前在服源码是不同状态
 `0004_personnel_classification` 仅新增分类附表，保留原档案、图片、模板和历史引用。它在源码或制品中存在，**不表示 HOME 已升级或允许升级**；当前兼容守卫须继续拒绝未经批准的新迁移。真实升级需要部署负责人在独立窗口核对当前数据库版本、完成一致性备份、确认新旧源码启动及恢复策略，再执行并验收。
 
 降回 `0003` 会删除分类与外部参考号元数据，不能称为无损数据回滚；代码回退也不会自动恢复或撤销这些数据。前端 UI、后端 API、真实 schema 与公网端点必须分别验收，本 README 不声明 V1.1 全部功能或真实模型端到端完成。
+
+
+## 项目维护
+
+[开发与自动化约定](docs/DEVELOPMENT.md) · [项目导航](https://github.com/lizhengyi3003)

@@ -275,6 +275,21 @@ class DiscoveryTests(unittest.TestCase):
         self.e.api["/actions/runs/42/attempts/2"]["updated_at"] = "2026-12-06T11:03:00Z"
         self.reject("attempt_metadata_changed", lambda: self.session().discover())
 
+    def test_same_run_app_artifact_is_never_a_backend_fallback(self):
+        path = "/actions/runs/42/artifacts?per_page=100"
+        app = dict(self.e.artifact, id=78, name=f"app-{SHA}-42-2")
+        self.e.api[path] = {"total_count": 1, "artifacts": [app]}
+        self.reject("artifact_ambiguous", lambda: self.session().discover())
+        self.assertEqual(self.e.downloads, [])
+
+        self.setUp_fresh_store()
+        self.e.api[path] = {"total_count": 2, "artifacts": [app, self.e.artifact]}
+        session = self.session()
+        prepared = session.prepare(session.discover())
+        self.assertEqual(self.e.downloads, [77])
+        self.assertEqual(prepared.verified.files, tuple(sorted(self.e.files.items())))
+        self.assertFalse(prepared.activation_authorized)
+
     def test_bounded_artifact_enumeration_rejects_incomplete_duplicates_and_legacy(self):
         path = "/actions/runs/42/artifacts?per_page=100"
         for value, code in (({"total_count": 2, "artifacts": [self.e.artifact]}, "artifact_list"),

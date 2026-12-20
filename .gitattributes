@@ -2,3 +2,4 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.mjs text eol=lf
+deploy/v11/* text eol=lf

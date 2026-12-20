@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}数智指挥大屏 - {{ sys_cfg.system_name }}{% endblock %}
+{% block body_class %}big-screen-body{% endblock %}
+{% block header %}{% endblock %}
+{% block footer %}{% endblock %}
+
+{% block content %}
+<div class="container-fluid py-3 px-4">
+  <!-- 顶部栏 -->
+  <div class="bs-panel d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+    <div class="d-flex align-items-center gap-3">
+      <span id="bsRunStatus" class="badge bg-success px-3 py-2">运行正常</span>
+      <h4 class="mb-0 fw-bold text-info">海关缉私嫌疑人筛查 · 数智指挥大屏</h4>
+    </div>
+    <div class="d-flex align-items-center gap-3 small">
+      <span>当前时间：<strong id="bsClock">--</strong></span>
+      <span>数据更新于：<strong id="bsUpdatedAt">--</strong></span>
+      <a href="{% if from_admin %}/admin{% else %}/{% endif %}" class="btn btn-outline-info btn-sm">返回{% if from_admin %}管理端{% else %}工作台{% endif %}</a>
+    </div>
+  </div>
+
+  <div class="row g-3">
+    <!-- 左列：命中与四类任务 -->
+    <div class="col-lg-4 d-flex flex-column gap-3">
+      <div class="bs-panel">
+        <div class="bs-title">实时检测命中总数</div>
+        <div class="d-flex align-items-baseline justify-content-between">
+          <div class="bs-kpi bs-kpi-danger" id="bsHitsTotal">0</div>
+          <div class="small text-info">近 24 小时新增：<strong id="bsHits24h">0</strong></div>
+        </div>
+      </div>
+
+      <div class="bs-panel">
+        <div class="bs-title">命中构成（三项分列，不相加）</div>
+        <div class="row g-2 text-center small">
+          <div class="col-4">
+            <div class="p-2 rounded bg-dark bg-opacity-50">
+              <div class="text-secondary">筛查任务命中</div>
+              <div class="fs-4 fw-bold text-danger" id="bsCompTaskHits">0</div>
+            </div>
+          </div>
+          <div class="col-4">
+            <div class="p-2 rounded bg-dark bg-opacity-50">
+              <div class="text-secondary">摄像头人流告警</div>
+              <div class="fs-4 fw-bold text-warning" id="bsCompFlowAlerts">0</div>
+            </div>
+          </div>
+          <div class="col-4">
+            <div class="p-2 rounded bg-dark bg-opacity-50">
+              <div class="text-secondary">人流累计人次</div>
+              <div class="fs-4 fw-bold text-info" id="bsCompFlowEntries">0</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bs-panel flex-grow-1">
+        <div class="bs-title">四类筛查任务分布（累计 <span id="bsTasksTotal">0</span>）</div>
+        <div class="d-flex flex-column gap-2 small">
+          <div class="d-flex justify-content-between"><span>静态图片</span><strong id="bsTaskStatic">0</strong></div>
+          <div class="d-flex justify-content-between"><span>视频文件</span><strong id="bsTaskVideo">0</strong></div>
+          <div class="d-flex justify-content-between"><span>局域网摄像头实时</span><strong id="bsTaskCamera">0</strong></div>
+          <div class="d-flex justify-content-between"><span>摄像头实时告警</span><strong id="bsTaskFlowAlert">0</strong></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 中列：汇总与交互数字人 -->
+    <div class="col-lg-4 d-flex flex-column gap-3">
+      <div class="bs-panel">
+        <div class="row text-center">
+          <div class="col-4">
+            <div class="small text-secondary">命中</div>
+            <div class="bs-kpi bs-kpi-danger" id="bsCenterHits">0</div>
+          </div>
+          <div class="col-4 border-start border-end border-secondary">
+            <div class="small text-secondary">任务</div>
+            <div class="bs-kpi bs-kpi-accent" id="bsCenterTasks">0</div>
+          </div>
+          <div class="col-4">
+            <div class="small text-secondary">在线</div>
+            <div class="bs-kpi text-success" id="bsCenterOnline">0</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bs-panel flex-grow-1 d-flex flex-column">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <div class="bs-title mb-0">全息态势数字人（仅展示交互，不影响指标）</div>
+          <button id="btnToggleTour" class="btn btn-outline-info btn-sm py-0 px-2" style="font-size:0.75rem;">巡游中</button>
+        </div>
+        <canvas id="digitalHumanCanvas" width="460" height="360"></canvas>
+        <div class="text-center text-secondary" style="font-size: 0.76rem;">支持左键拖拽旋转 · 滚轮缩放 · 自动巡游</div>
+      </div>
+    </div>
+
+    <!-- 右列：消息、在线与账号 -->
+    <div class="col-lg-4 d-flex flex-column gap-3">
+      <div class="bs-panel">
+        <div class="bs-title">缉私办通消息统计</div>
+        <div class="d-flex justify-content-between align-items-baseline mb-2">
+          <div><span class="small text-secondary">近 24 小时消息量：</span><strong class="fs-4 text-info" id="bsMsg24h">0</strong></div>
+          <div><span class="small text-secondary">累计消息量：</span><strong class="fs-5" id="bsMsgTotal">0</strong></div>
+        </div>
+        <div class="row g-2 text-center small">
+          <div class="col-3"><div class="p-1 rounded bg-dark bg-opacity-50">文本<div class="fw-bold" id="bsMsgText">0</div></div></div>
+          <div class="col-3"><div class="p-1 rounded bg-dark bg-opacity-50">图片<div class="fw-bold" id="bsMsgImage">0</div></div></div>
+          <div class="col-3"><div class="p-1 rounded bg-dark bg-opacity-50">表情<div class="fw-bold" id="bsMsgEmoji">0</div></div></div>
+          <div class="col-3"><div class="p-1 rounded bg-dark bg-opacity-50 text-danger">告警<div class="fw-bold" id="bsMsgAlert">0</div></div></div>
+        </div>
+      </div>
+
+      <div class="bs-panel">
+        <div class="bs-title">当前在线人数（<span id="bsOnlineTotal">0</span>）</div>
+        <div class="row g-2 text-center small mb-2">
+          <div class="col-4"><div class="p-1 rounded bg-dark bg-opacity-50">聊天 <strong id="bsOnlineOffice">0</strong></div></div>
+          <div class="col-4"><div class="p-1 rounded bg-dark bg-opacity-50">筛查 <strong id="bsOnlineScreening">0</strong></div></div>
+          <div class="col-4"><div class="p-1 rounded bg-dark bg-opacity-50">人流 <strong id="bsOnlineFlow">0</strong></div></div>
+        </div>
+        <div class="small text-secondary mb-1">当前在线关员</div>
+        <div id="bsOnlineOfficers" class="small">暂无在线人员</div>
+      </div>
+
+      <div class="bs-panel">
+        <div class="bs-title">注册账号统计（总数 <span id="bsAccTotal">0</span>）</div>
+        <div class="row g-2 text-center small">
+          <div class="col-4"><div class="p-2 rounded bg-dark bg-opacity-50">启用<div class="fs-5 fw-bold text-success" id="bsAccEnabled">0</div></div></div>
+          <div class="col-4"><div class="p-2 rounded bg-dark bg-opacity-50">禁用<div class="fs-5 fw-bold text-secondary" id="bsAccDisabled">0</div></div></div>
+          <div class="col-4"><div class="p-2 rounded bg-dark bg-opacity-50">管理员<div class="fs-5 fw-bold text-warning" id="bsAccAdmin">0</div></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script nonce="{{ csp_nonce }}" src="/static/js/big_screen.js"></script>
+{% endblock %}

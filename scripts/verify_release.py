@@ -148,8 +148,7 @@ def _complete_list(value, name):
     return items
 
 
-def _artifact(value, selected, started, completed, now):
-    expected_name = f"backend-{selected.source_sha}-{selected.run_id}-{selected.attempt}"
+def _artifact(value, selected, expected_name, started, completed, now):
     require(type(value.get("id")) is int and value["id"] == selected.artifact_id
             and value.get("name") == expected_name, "artifact_identity_or_legacy_protocol")
     require(value.get("expired") is False and timestamp(value.get("expires_at")) > now,
@@ -167,42 +166,48 @@ def _artifact(value, selected, started, completed, now):
             "artifact_source")
 
 
-def _payload(archive_bytes, selected):
+def checked_zip(archive_bytes, selected, *, archive_name, manifest_name):
     require(isinstance(archive_bytes, bytes) and 0 < len(archive_bytes) <= MAX_ARCHIVE,
             "zip_size")
     require("sha256:" + hashlib.sha256(archive_bytes).hexdigest() == selected.artifact_digest,
             "zip_digest")
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
         members = archive.infolist()
-        expected = {"backend.tar", "backend.tar.sha256", "release.json"}
+        expected = {archive_name, archive_name + ".sha256", manifest_name}
         require(len(members) == 3 and {m.filename for m in members} == expected, "zip_members")
         result = {}
         for member in members:
             mode = member.external_attr >> 16
-            require(not member.is_dir() and mode & 0o170000 in {0, 0o100000}
+            require(member.orig_filename == member.filename and not member.is_dir()
+                    and mode & 0o170000 in {0, 0o100000}
                     and not member.flag_bits & 1
                     and member.compress_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED},
                     "zip_member_type")
-            limit = MAX_ARCHIVE if member.filename == "backend.tar" else 8192
+            limit = MAX_ARCHIVE if member.filename == archive_name else 8192
             require(0 <= member.file_size <= limit, "zip_member_size")
             with archive.open(member) as stream:
                 result[member.filename] = stream.read(limit + 1)
             require(len(result[member.filename]) == member.file_size, "zip_member_size")
-    payload = result["backend.tar"]
+    payload = result[archive_name]
     digest = hashlib.sha256(payload).hexdigest()
-    require(result["backend.tar.sha256"] == f"{digest}  backend.tar\n".encode("ascii"),
+    require(result[archive_name + ".sha256"] == f"{digest}  {archive_name}\n".encode("ascii"),
             "payload_digest")
+    return payload, digest, strict_json(result[manifest_name], 8192)
+
+
+def _backend_package(archive_bytes, selected, tree):
+    payload, digest, manifest = checked_zip(archive_bytes, selected, archive_name="backend.tar",
+                                            manifest_name="release.json")
     expected_manifest = {
         "schema": 1, "repository": REPOSITORY, "repository_id": REPOSITORY_ID,
         "workflow_id": WORKFLOW_ID, "workflow_path": WORKFLOW_PATH,
         "source_sha": selected.source_sha, "run_id": selected.run_id,
         "run_attempt": selected.attempt, "payload_sha256": digest,
     }
-    manifest = strict_json(result["release.json"], 8192)
     require(manifest == expected_manifest and all(
         type(manifest[key]) is int for key in ("schema", "repository_id", "workflow_id", "run_id", "run_attempt")
     ), "release_manifest")
-    return payload, digest
+    return digest, _files(payload, tree)
 
 
 def _files(payload, tree):
@@ -222,16 +227,21 @@ def _files(payload, tree):
         expected[name] = item["sha"]
     require(REQUIRED_FILES <= expected.keys() and any(
         name.startswith("migrations/versions/") for name in expected), "missing_source_files")
+    return checked_tar(payload, tree["source_sha"], expected, safe_path)
+
+
+def checked_tar(payload, source_sha, expected, check_path):
+    """Return only bounded, Git-verified regular files. Never apply archive metadata."""
     require(len(expected) <= MAX_MEMBERS, "too_many_files")
     seen, files, directories = set(), {}, set()
     for name in expected:
         parts = name.split("/")
         directories.update("/".join(parts[:i]) for i in range(1, len(parts)))
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
-        require(archive.pax_headers.get("comment") == tree["source_sha"], "archive_revision")
+        require(archive.pax_headers.get("comment") == source_sha, "archive_revision")
         for number, member in enumerate(archive, 1):
             require(number <= MAX_MEMBERS * 2, "too_many_members")
-            name = safe_path(member.name)
+            name = check_path(member.name)
             require(name.casefold() not in seen, "duplicate_archive_path")
             seen.add(name.casefold())
             require(member.mode & 0o7000 == 0 and member.sparse is None, "archive_member_type")
@@ -239,7 +249,8 @@ def _files(payload, tree):
             if member.isdir():
                 require(name in directories and member.size == 0, "archive_directory")
                 continue
-            require(member.isfile() and name in expected and 0 <= member.size <= MAX_FILE,
+            require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and name in expected
+                    and 0 <= member.size <= MAX_FILE,
                     "archive_member_type_or_path")
             with archive.extractfile(member) as stream:
                 data = stream.read(MAX_FILE + 1)
@@ -255,6 +266,12 @@ def verify_release(selected, policy, *, read_json, read_artifact, now, emit_cand
     read_json(relative_api_path) and read_artifact(artifact_id) must be trusted,
     bounded GET-only adapters. emit_candidate, if supplied, owns isolated output.
     """
+    return verify_source(selected, policy, read_json=read_json, read_artifact=read_artifact,
+                         now=now, prefix="backend", unpack=_backend_package, emit_candidate=emit_candidate)
+
+
+def verify_source(selected, policy, *, read_json, read_artifact, now, prefix, unpack, emit_candidate=None):
+    """Shared provenance checks. The trusted caller supplies the package decoder."""
     try:
         require(isinstance(selected, Selection) and sha(selected.source_sha)
                 and all(positive(x) for x in (selected.run_id, selected.attempt, selected.artifact_id))
@@ -312,30 +329,31 @@ def verify_release(selected, policy, *, read_json, read_artifact, now, emit_cand
         tree_sha = commit["tree"]["sha"]
         tree = get(f"/git/trees/{tree_sha}?recursive=1")
         require(tree.get("sha") == tree_sha, "commit_tree_identity")
-        pins = [x for x in tree.get("tree", []) if x.get("path") == WORKFLOW_PATH]
+        require(tree.get("truncated") is False and isinstance(tree.get("tree"), list)
+                and len(tree["tree"]) <= 10000, "incomplete_git_tree")
+        pins = [x for x in tree["tree"] if x.get("path") == WORKFLOW_PATH]
         require(len(pins) == 1 and pins[0].get("type") == "blob"
                 and pins[0].get("mode") == "100644" and pins[0].get("sha") == policy.workflow_blob_sha,
                 "unapproved_workflow_content")
         artifacts = _complete_list(get(
             f"/actions/runs/{selected.run_id}/artifacts?per_page=100"), "artifacts")
-        matches = [x for x in artifacts if x.get("id") == selected.artifact_id or x.get("name") ==
-                   f"backend-{selected.source_sha}-{selected.run_id}-{selected.attempt}"]
+        name = f"{prefix}-{selected.source_sha}-{selected.run_id}-{selected.attempt}"
+        matches = [x for x in artifacts if x.get("id") == selected.artifact_id or x.get("name") == name]
         require(len(matches) == 1, "ambiguous_artifact")
-        _artifact(matches[0], selected, started, completed, clock())
+        _artifact(matches[0], selected, name, started, completed, clock())
         artifact = get(f"/actions/artifacts/{selected.artifact_id}")
-        _artifact(artifact, selected, started, completed, clock())
+        _artifact(artifact, selected, name, started, completed, clock())
         require(artifact == matches[0], "artifact_metadata_changed")
         try:
             archive_bytes = read_artifact(selected.artifact_id)
         except Exception:
             raise VerificationError("artifact_read_failed") from None
-        payload, digest = _payload(archive_bytes, selected)
-        tree = {**tree, "source_sha": selected.source_sha}
-        files = _files(payload, tree)
+        digest, files = unpack(archive_bytes, selected, {**tree, "source_sha": selected.source_sha})
+        require(len(archive_bytes) == artifact["size_in_bytes"], "artifact_size")
         current()
         require(run_state() == (started, completed), "attempt_metadata_changed")
         final = get(f"/actions/artifacts/{selected.artifact_id}")
-        _artifact(final, selected, started, completed, clock())
+        _artifact(final, selected, name, started, completed, clock())
         require(final == artifact, "artifact_metadata_changed")
         verified = VerifiedRelease(selected, digest, policy.workflow_blob_sha, files, clock().isoformat())
     except VerificationError:

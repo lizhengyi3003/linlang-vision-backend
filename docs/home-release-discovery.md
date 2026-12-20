@@ -1,6 +1,6 @@
 # NP5：有界发现与惰性准备
 
-基线是 backend main `d0fe0472f8d7232adf561fe3119fb1b3d13dc08e`。
+本分支已同步 backend main `8096e2e84021280e2b1f937f81a784315d0ecf9e`。
 本包仅新增 `home_release_discovery.py`、对应测试及本文档；没有 CLI、后台循环、
 真实网络请求、凭据发现、候选磁盘输出或安装动作。旧 A/B/C1/C2/C3/C4/NP1/NP2、
 workflow、应用五依赖和应用归档白名单保持原样。
@@ -49,6 +49,9 @@ callback 和模块必须从候选之外的受信安装 pins 组合。不得从�
 唯一 artifact by-id。列表 total_count 必须与实际项数一致并在显式较低上限内；重复
 id/name、旧 `backend-<SHA>` 名称、过期、跨 repo/head repo、错误 run/attempt、非成功
 或非 push/受批准 workflow_dispatch、未来/过旧时间、metadata 改变均拒绝。
+
+同一运行可以同时生成后端和应用制品。发现与核验共用从受信请求计算的
+`backend-<SHA>-<run_id>-<attempt>` 名称。只有 `app-…` 时拒绝准备，不替换后端包。
 
 发现不能独自证明 workflow 内容 pin、job 完整性或 ZIP 正确；这些只在准备阶段由
 旧 `verify_release.verify_release` 全量检查。`prepare` 只收本 session 返回的同一个
