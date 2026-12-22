@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import queue
 import tempfile
 import unittest
 from dataclasses import replace
@@ -202,6 +203,61 @@ class LiveCameraHTTPTests(unittest.TestCase):
         own = self.client.get("/api/camera").json()
         self.assertEqual(own["size"], [64, 32])
         self.assertEqual(own["faces"][0]["bbox"], [1, 2, 20, 24])
+
+    def _idle_stream(self):
+        live = self.container.live
+        token, channel = live.subscribe_live(self.actor)
+        clock = SimpleNamespace(now=100.0)
+
+        def idle(timeout):
+            self.assertEqual(timeout, 0.5)
+            clock.now += timeout
+            raise queue.Empty
+
+        self.enterContext(patch.object(channel, "get", side_effect=idle))
+        self.enterContext(patch("app.services.live_service.time.monotonic", lambda: clock.now))
+        stream = live.iter_sse(self.actor, token, channel)
+        self.addCleanup(stream.close)
+        return token, stream, clock
+
+    def test_idle_stream_refreshes_real_snapshots_beyond_frontend_timeout(self):
+        _, stream, clock = self._idle_stream()
+        live = self.container.live
+        with patch.object(live, "live_snapshot", wraps=live.live_snapshot) as snapshots:
+            first = json.loads(next(stream).removeprefix("data: "))
+            self.assertIsNone(first["camera"]["last_session"])
+            # Change persisted state without a queue notification.
+            with self.container.db.session() as db:
+                db.add(ScreeningTask(id="idle-history", task_type="lan_camera", operator_id=self.actor.id,
+                                     operator_name="admin", source_label="synthetic", model_tier="YuNet",
+                                     model_version="YuNet", status="stopped", started_at=200.0, ended_at=201.0))
+            delivered = []
+            for _ in range(32):
+                message = next(stream)
+                if message.startswith(":"):
+                    continue
+                self.assertTrue(message.startswith("data: "))
+                data = json.loads(message.removeprefix("data: "))
+                self.assertEqual(data["camera"]["last_session"]["id"], "idle-history")
+                self.assertEqual(data["counts"], first["counts"])
+                delivered.append(clock.now)
+            self.assertEqual(delivered, [105.0, 110.0, 115.0])
+            self.assertEqual(snapshots.call_count, 4)
+
+    def test_idle_db_revocation_closes_before_next_snapshot(self):
+        for ticks in (0, 9):
+            with self.subTest(ticks=ticks):
+                token, stream, _ = self._idle_stream()
+                self.assertTrue(next(stream).startswith("data: "))
+                for _ in range(ticks):
+                    self.assertTrue(next(stream).startswith(":"))
+                self.container.security.logout(self.actor.session_token)
+                self.assertEqual(next(stream), "event: revoked\ndata: {}\n\n")
+                with self.assertRaises(StopIteration):
+                    next(stream)
+                self.assertNotIn(token, self.container.presence._live_subscribers)
+                if ticks == 0:
+                    self.actor, _ = self.container.security.authenticate("admin", "admin123456")
 
     def test_eventsource_snapshot_revocation_overflow_and_disconnect_cleanup(self):
         token, channel = self.container.live.subscribe_live(self.actor)

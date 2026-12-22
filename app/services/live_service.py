@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import threading
 import time
 from collections import deque
@@ -259,45 +260,42 @@ class LiveService:
         return token, channel
 
     def iter_sse(self, actor: AuthUser, token: str, channel):
-        import json
         try:
-            snapshot = self.live_snapshot(actor)
-            # The PR #5 browser consumer uses EventSource.onmessage, which only
-            # receives unnamed `data:` events. Keep the initial snapshot on that path.
-            yield "data: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+            event = {}
             while True:
-                try:
-                    event = channel.get(timeout=0.5)
-                except __import__("queue").Empty:
-                    try:
-                        with self.db.read_session() as session:
-                            self._authorize(session, actor, "alerts.read")
-                    except LiveServiceError:
-                        yield "event: revoked\ndata: {}\n\n"
-                        return
-                    yield ": keepalive\n\n"
-                    continue
                 if event.get("event") == "revoked":
                     yield "event: revoked\ndata: {}\n\n"
-                    return
-                if event.get("event") == "reset-required":
-                    # This endpoint is snapshot-only, not a replay log. Return a
-                    # complete fresh projection through onmessage before closing;
-                    # EventSource will reconnect normally after the stream ends.
-                    try:
-                        data = self.live_snapshot(actor)
-                    except LiveServiceError:
-                        yield "event: revoked\ndata: {}\n\n"
-                        return
-                    data["reset_required"] = True
-                    yield "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n"
                     return
                 try:
                     data = self.live_snapshot(actor)
                 except LiveServiceError:
                     yield "event: revoked\ndata: {}\n\n"
                     return
+                reset = event.get("event") == "reset-required"
+                if reset:
+                    data["reset_required"] = True
+                # Only an unnamed message reaches the browser's onmessage timer.
+                refresh_at = time.monotonic() + 5.0
                 yield "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                if reset:
+                    return
+
+                while True:
+                    try:
+                        event = channel.get(timeout=0.5)
+                        break
+                    except queue.Empty:
+                        if time.monotonic() >= refresh_at:
+                            # live_snapshot rechecks both capabilities before sending.
+                            event = {}
+                            break
+                        try:
+                            with self.db.read_session() as session:
+                                self._authorize(session, actor, "alerts.read")
+                        except LiveServiceError:
+                            yield "event: revoked\ndata: {}\n\n"
+                            return
+                        yield ": keepalive\n\n"
         finally:
             self.presence.unsubscribe_live(token)
 

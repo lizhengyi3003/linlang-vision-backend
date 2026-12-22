@@ -53,7 +53,12 @@ separate service-status contract.
 
 `/api/events/live` is a bounded snapshot observer, not a replay log. The initial
 snapshot and subsequent snapshots use unnamed SSE `data:` messages for the fixed
-frontend's default `EventSource.onmessage` handler. Revocation uses the named
+frontend's default `EventSource.onmessage` handler. During idle periods the
+server checks the session every 0.5 seconds and sends a newly authorized
+camera and counts snapshot every five seconds by the monotonic clock.
+Comments between snapshots do not reset the browser's 15-second timeout.
+A snapshot confirms the current view, not the arrival of another camera frame.
+Revocation uses the named
 `revoked` event. Queue overflow discards stale notifications, emits a complete
 snapshot marked `reset_required`, then closes. The subscriber is removed both by
 the generator's `finally` block and the response background cleanup, which is
