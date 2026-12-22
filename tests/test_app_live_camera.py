@@ -1,0 +1,304 @@
+"""Synthetic HTTP, EventSource, and Tornado camera-ingress contracts."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from PIL import Image
+import tornado.httpclient
+import tornado.httpserver
+import tornado.netutil
+import tornado.websocket
+
+from app.application import create_container, create_fastapi_app, create_tornado_app
+from app.models.entities import ScreeningTask, User
+
+
+def jpeg_bytes(width: int = 64, height: int = 32) -> bytes:
+    image = Image.new("RGB", (width, height), (28, 78, 140))
+    output = io.BytesIO()
+    image.save(output, format="JPEG")
+    return output.getvalue()
+
+
+class LiveCameraHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="app-live-camera-")
+        self.env = patch.dict(os.environ, {
+            "APP_PUBLIC_MODE": "0",
+            "APP_ORIGINS": "http://127.0.0.1",
+            "APP_WORKSPACE_DIR": str(Path(self.tmp.name) / "workspace"),
+            "APP_SECRET_KEY": "synthetic-live-camera-test-key",
+            "DEFAULT_ADMIN_USERNAME": "admin",
+            "DEFAULT_ADMIN_PASSWORD": "admin123456",
+        }, clear=False)
+        self.env.start()
+        self.container = create_container(data_dir_override=self.tmp.name)
+        self.client = TestClient(create_fastapi_app(self.container))
+        response = self.client.post("/api/login", json={"username": "admin", "password": "admin123456"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.actor = self.container.security.get_user_by_token(
+            self.client.cookies.get("smuggling_session"))
+
+    def tearDown(self):
+        self.client.close()
+        self.container.shutdown()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_camera_empty_mode_and_owner_isolation_contract(self):
+        empty = self.client.get("/api/camera")
+        self.assertEqual(empty.status_code, 200, empty.text)
+        camera = empty.json()
+        self.assertEqual(camera["state"], "offline")
+        self.assertEqual(camera["size"], [])
+        self.assertEqual(camera["faces"], [])
+        self.assertEqual(camera["detections"], [])
+        self.assertEqual(self.client.get("/api/camera/frame").status_code, 404)
+
+        self.assertEqual(self.client.put("/api/camera/mode", json={"mode": "bogus"}).status_code, 422)
+        with patch.object(self.container.screening, "set_active_camera_mode",
+                          side_effect=RuntimeError("模型未就绪")):
+            unavailable = self.client.put("/api/camera/mode", json={"mode": "object"})
+        self.assertEqual(unavailable.status_code, 503, unavailable.text)
+
+        with self.container.db.session() as db:
+            officer = User(username="camera-officer",
+                           password_hash=self.container.security.hash_password("officer-pass"),
+                           role="officer", enabled=True)
+            db.add(officer)
+            db.flush()
+            officer_id = officer.id
+            db.add(ScreeningTask(id="camera-admin", task_type="lan_camera", operator_id=self.actor.id,
+                                 operator_name="admin", source_label="synthetic-A", model_tier="YuNet",
+                                 model_version="YuNet", status="stopped", started_at=200.0, ended_at=201.0))
+            db.add(ScreeningTask(id="camera-officer", task_type="lan_camera", operator_id=officer_id,
+                                 operator_name="camera-officer", source_label="synthetic-B", model_tier="YuNet",
+                                 model_version="YuNet", status="stopped", started_at=202.0, ended_at=203.0))
+
+        encoded = base64.b64encode(jpeg_bytes()).decode("ascii")
+        self.container.live.record_camera_frame(
+            "camera-admin", frame_b64="data:image/jpeg;base64," + encoded, width=64, height=32,
+            detections=[{"score": .8, "bbox": [1, 2, 20, 24]}], latency_ms=4.0,
+            processed=1, mode="face")
+
+        officer_client = TestClient(create_fastapi_app(self.container))
+        try:
+            login = officer_client.post("/api/login", json={
+                "username": "camera-officer", "password": "officer-pass"})
+            self.assertEqual(login.status_code, 200, login.text)
+            own = officer_client.get("/api/camera").json()
+            self.assertEqual(own["last_session"]["id"], "camera-officer")
+            self.assertEqual(own["faces"], [])
+            self.assertEqual(own["detections"], [])
+            self.assertEqual(own["size"], [])
+            self.assertEqual(officer_client.get("/api/camera/frame").status_code, 404)
+            history = officer_client.get("/api/camera/history")
+            self.assertEqual(history.status_code, 200, history.text)
+            self.assertEqual([row["id"] for row in history.json()], ["camera-officer"])
+        finally:
+            officer_client.close()
+
+        frame = self.client.get("/api/camera/frame")
+        self.assertEqual(frame.status_code, 200, frame.text)
+        self.assertEqual(frame.headers["x-frame-version"], "1")
+        own = self.client.get("/api/camera").json()
+        self.assertEqual(own["size"], [64, 32])
+        self.assertEqual(own["faces"][0]["bbox"], [1, 2, 20, 24])
+
+    def test_eventsource_snapshot_revocation_overflow_and_disconnect_cleanup(self):
+        token, channel = self.container.live.subscribe_live(self.actor)
+        stream = self.container.live.iter_sse(self.actor, token, channel)
+        first = next(stream)
+        self.assertTrue(first.startswith("data: "))
+        self.assertNotIn("event:", first)
+        data = json.loads(first.removeprefix("data: ").strip())
+        self.assertIn("camera", data)
+        self.assertEqual(data["camera"]["size"], [])
+        self.container.presence.revoke_live_user(self.actor.id, "session revoked")
+        self.assertTrue(next(stream).startswith("event: revoked\n"))
+        with self.assertRaises(StopIteration):
+            next(stream)
+        self.assertNotIn(token, self.container.presence._live_subscribers)
+
+        token, channel = self.container.live.subscribe_live(self.actor, capacity=1)
+        stream = self.container.live.iter_sse(self.actor, token, channel)
+        next(stream)
+        self.container.presence.publish_live_event({"kind": "first"})
+        self.container.presence.publish_live_event({"kind": "overflow"})
+        reset = next(stream)
+        self.assertTrue(reset.startswith("data: "))
+        self.assertTrue(json.loads(reset.removeprefix("data: ").strip())["reset_required"])
+        with self.assertRaises(StopIteration):
+            next(stream)
+        self.assertNotIn(token, self.container.presence._live_subscribers)
+
+        token, channel = self.container.live.subscribe_live(self.actor)
+        stream = self.container.live.iter_sse(self.actor, token, channel)
+        next(stream)
+        stream.close()
+        self.assertNotIn(token, self.container.presence._live_subscribers)
+
+
+class CameraIngestWebSocketTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="app-live-ws-")
+        self.env = patch.dict(os.environ, {
+            "APP_PUBLIC_MODE": "0",
+            "APP_ORIGINS": "http://127.0.0.1",
+            "APP_WORKSPACE_DIR": str(Path(self.tmp.name) / "workspace"),
+            "APP_SECRET_KEY": "synthetic-live-websocket-test-key",
+            "DEFAULT_ADMIN_USERNAME": "admin",
+            "DEFAULT_ADMIN_PASSWORD": "admin123456",
+        }, clear=False)
+        self.env.start()
+        self.container = create_container(data_dir_override=self.tmp.name)
+        self.client = TestClient(create_fastapi_app(self.container))
+        response = self.client.post("/api/login", json={"username": "admin", "password": "admin123456"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.actor = self.container.security.get_user_by_token(
+            self.client.cookies.get("smuggling_session"))
+
+    def tearDown(self):
+        self.client.close()
+        self.container.shutdown()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    async def _with_server(self, scenario):
+        sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
+        port = sockets[0].getsockname()[1]
+        server = tornado.httpserver.HTTPServer(create_tornado_app(self.container))
+        server.add_sockets(sockets)
+        try:
+            await scenario(f"ws://127.0.0.1:{port}/ws/cameras/laptop/ingest")
+        finally:
+            server.stop()
+            await server.close_all_connections()
+
+    async def _connect(self, url):
+        headers = {
+            "Origin": "http://127.0.0.1",
+            "Cookie": "smuggling_session=" + self.actor.session_token,
+        }
+        ws = await tornado.websocket.websocket_connect(
+            tornado.httpclient.HTTPRequest(url, headers=headers, connect_timeout=3))
+        status = json.loads(await asyncio.wait_for(ws.read_message(), 3))
+        self.assertEqual(status["type"], "camera_status")
+        self.assertEqual(status["mode"], "face")
+        return ws, status["task_id"]
+
+    async def _ack(self, ws, sequence: int, status: str):
+        message = await asyncio.wait_for(ws.read_message(), 3)
+        value = json.loads(message)
+        self.assertEqual(value["type"], "frame_ack")
+        self.assertEqual(value["sequence"], sequence)
+        self.assertEqual(value["status"], status)
+        return value
+
+    def _patch_face_pipeline(self):
+        # The returned face intentionally has no to_dict method. The application
+        # converts this engine object into the JSON dictionaries consumed by PR #5.
+        face = SimpleNamespace(bbox=(2, 3, 24, 27), confidence=.93,
+                               keypoints={"nose": (13.0, 15.0)})
+        return (
+            patch.object(self.container.vision, "yunet_status", return_value={"ready": True}),
+            patch.object(self.container.vision, "detect_faces_yunet", return_value=[face]),
+            patch.object(self.container.vision, "annotate_frame", side_effect=lambda image, **_: image),
+            patch.object(self.container.vision, "encode_frame_b64", return_value=
+                         "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes()).decode("ascii")),
+        )
+
+    def test_ingest_route_registers_processes_faces_and_enforces_rate_and_dimensions(self):
+        async def scenario(url):
+            ws, task_id = await self._connect(url)
+            try:
+                with self.container.presence._lock:
+                    self.assertTrue(any(meta.channel == "camera" and meta.user_id == self.actor.id
+                                        for meta in self.container.presence._meta.values()))
+                frame = jpeg_bytes()
+                await ws.write_message(frame, binary=True)
+                first_ack = await self._ack(ws, 1, "processed")
+                self.assertEqual(first_ack["version"], 1)
+                # An immediate second frame is dropped by the per-connection 5 fps gate.
+                await ws.write_message(frame, binary=True)
+                await self._ack(ws, 2, "dropped")
+                await asyncio.sleep(.21)
+                await ws.write_message(jpeg_bytes(1281, 1), binary=True)
+                await self._ack(ws, 3, "dropped")
+                await asyncio.sleep(.21)
+                await ws.write_message(jpeg_bytes(1, 721), binary=True)
+                await self._ack(ws, 4, "dropped")
+                await asyncio.sleep(.21)
+                # The default WebSocket opcode is text. Invalid frame messages
+                # must receive a dropped ACK rather than terminating the stream.
+                await ws.write_message(b"not-a-jpeg", binary=False)
+                await self._ack(ws, 5, "dropped")
+                await asyncio.sleep(.21)
+                await ws.write_message(frame, binary=True)
+                second_ack = await self._ack(ws, 6, "processed")
+                self.assertEqual(second_ack["version"], 2)
+
+                snapshot = self.container.live.camera_snapshot(self.actor)
+                self.assertEqual(snapshot["state"], "running")
+                self.assertEqual(snapshot["mode"], "face")
+                self.assertEqual(snapshot["size"], [64, 32])
+                self.assertEqual(snapshot["received"], 2)
+                self.assertEqual(snapshot["processed"], 2)
+                self.assertEqual(snapshot["dropped"], 4)
+                self.assertEqual(snapshot["faces"][0]["bbox"], [2, 3, 24, 27])
+                self.assertAlmostEqual(snapshot["detections"][0]["score"], .93)
+                self.assertGreaterEqual(snapshot["fps"] or 0, 0)
+                with self.container.db.read_session() as db:
+                    task = db.get(ScreeningTask, task_id)
+                    self.assertEqual(task.operator_id, self.actor.id)
+                    self.assertEqual(task.processed_items, 2)
+                self.assertTrue(task.status == "running")
+            finally:
+                ws.close()
+                self.assertIsNone(await asyncio.wait_for(ws.read_message(), 3))
+            with self.container.db.read_session() as db:
+                self.assertEqual(db.get(ScreeningTask, task_id).status, "stopped")
+            with self.container.presence._lock:
+                self.assertFalse(any(meta.channel == "camera" for meta in self.container.presence._meta.values()))
+
+        patches = self._patch_face_pipeline()
+        with patches[0], patches[1], patches[2], patches[3]:
+            asyncio.run(self._with_server(scenario))
+
+    def test_ingest_rejects_png_even_when_pixels_are_decodable(self):
+        from app.services.vision_service import VisionService
+        png = io.BytesIO()
+        Image.new("RGB", (4, 4), (1, 2, 3)).save(png, format="PNG")
+        with self.assertRaisesRegex(ValueError, "JPEG"):
+            VisionService.decode_jpeg_bytes(png.getvalue())
+
+    def test_session_revocation_closes_socket_and_stops_its_task(self):
+        async def scenario(url):
+            ws, task_id = await self._connect(url)
+            self.container.presence.force_disconnect_user(self.actor.id, "session revoked")
+            forced = await asyncio.wait_for(ws.read_message(), 3)
+            self.assertIn("force_logout", forced)
+            self.assertIsNone(await asyncio.wait_for(ws.read_message(), 3))
+            ws.close()
+            with self.container.db.read_session() as db:
+                self.assertEqual(db.get(ScreeningTask, task_id).status, "stopped")
+            with self.container.presence._lock:
+                self.assertFalse(any(meta.channel == "camera" for meta in self.container.presence._meta.values()))
+
+        patches = self._patch_face_pipeline()
+        with patches[0], patches[1], patches[2], patches[3]:
+            asyncio.run(self._with_server(scenario))
+
+
+if __name__ == "__main__":
+    unittest.main()

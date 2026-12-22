@@ -56,6 +56,14 @@ class AppPersonnelSchema(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class AppLiveSchema(Base):
+    """Version marker for additive app-native live/review state."""
+
+    __tablename__ = "app_live_schema"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ArchiveSubject(Base):
     """App-native personnel/object archive, isolated from legacy backend DB."""
 
@@ -206,6 +214,29 @@ class ScreeningItem(Base):
 
     __table_args__ = (
         CheckConstraint("status IN ('hit', 'miss', 'failed')", name="ck_screening_item_status"),
+    )
+
+
+class LiveAlert(Base):
+    """Persistent review overlay for a real screening hit; never an identity match."""
+
+    __tablename__ = "live_alerts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    item_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("screening_items.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown", server_default="unknown")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    review_note: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
+    reviewed_by_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, nullable=False, default=now_ts, index=True)
+
+    __table_args__ = (
+        CheckConstraint("state IN ('pending', 'confirmed', 'dismissed')", name="ck_live_alert_state"),
+        CheckConstraint("mode IN ('face', 'object', 'unknown')", name="ck_live_alert_mode"),
+        CheckConstraint("revision >= 1", name="ck_live_alert_revision"),
     )
 
 

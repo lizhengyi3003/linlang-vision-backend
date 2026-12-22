@@ -21,6 +21,7 @@ from app.controllers import (
     agent_controller,
     auth_controller,
     flow_controller,
+    live_controller,
     office_controller,
     personnel_controller,
     screen_controller,
@@ -37,6 +38,7 @@ from app.services.admin_service import AdminService
 from app.services.agent_service import AgentService
 from app.services.flow_service import FlowService
 from app.services.metrics_service import MetricsService
+from app.services.live_service import LiveService
 from app.services.office_service import OfficeService
 from app.services.presence_service import PresenceHub
 from app.services.screening_service import ScreeningService
@@ -53,6 +55,7 @@ class AppContainer:
     vision: VisionService
     office: OfficeService
     screening: ScreeningService
+    live: LiveService
     flow: FlowService
     agent: AgentService
     metrics: MetricsService
@@ -62,6 +65,7 @@ class AppContainer:
     def shutdown(self) -> None:
         self.screening.stop_all()
         self.flow.stop_all()
+        self.live.close()
         self.db.dispose()
 
 
@@ -75,6 +79,9 @@ def create_container(data_dir_override: str | Path | None = None) -> AppContaine
     vision = VisionService(settings, db)
     office = OfficeService(settings, db, presence)
     screening = ScreeningService(settings, db, vision, presence, office)
+    live = LiveService(settings, db, presence)
+    screening.set_live_service(live)
+    live.bind_screening(screening)
     flow = FlowService(settings, db, vision, presence)
     agent = AgentService(settings, db, security)
     metrics = MetricsService(db, presence)
@@ -90,6 +97,7 @@ def create_container(data_dir_override: str | Path | None = None) -> AppContaine
         vision=vision,
         office=office,
         screening=screening,
+        live=live,
         flow=flow,
         agent=agent,
         metrics=metrics,
@@ -149,6 +157,7 @@ def create_fastapi_app(container: AppContainer | None = None) -> FastAPI:
         screen_controller.router,
         admin_controller.router,
         personnel_controller.router,
+        live_controller.router,
     ):
         fastapi_app.include_router(router)
 
@@ -167,11 +176,12 @@ def create_fastapi_app(container: AppContainer | None = None) -> FastAPI:
 
 def create_tornado_app(container: AppContainer) -> tornado.web.Application:
     return tornado.web.Application([
+        (r"/ws/cameras/laptop/ingest", live_controller.CameraIngestWebSocketHandler, {"container": container}),
         (r"/ws/office", OfficeWebSocketHandler, {"container": container}),
         (r"/ws/screening", ScreeningWebSocketHandler, {"container": container}),
         (r"/ws/flow", FlowWebSocketHandler, {"container": container}),
         (r"/ws/big-screen", BigScreenWebSocketHandler, {"container": container}),
-    ])
+    ], websocket_max_message_size=2 * 1024 * 1024)
 
 
 async def run_servers(container: AppContainer | None = None) -> None:

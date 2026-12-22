@@ -449,7 +449,7 @@ class VisionService:
         self,
         frame_bgr: np.ndarray,
         *,
-        suspects: list[DetectionBox] | None = None,
+        suspects: list[DetectionBox | dict[str, Any]] | None = None,
         faces: list[FaceDetection] | None = None,
     ) -> np.ndarray:
         """在图像副本上绘制嫌疑人「周sir」红框和 YuNet 人脸绿框+5 关键点。"""
@@ -466,9 +466,16 @@ class VisionService:
             pil_img = Image.fromarray(rgb)
             draw = ImageDraw.Draw(pil_img)
             for det in suspects:
-                x1, y1, x2, y2 = det.bbox
+                if isinstance(det, dict):
+                    x1, y1, x2, y2 = det["bbox"]
+                    label = str(det.get("label", "目标"))
+                    confidence = float(det.get("confidence", det.get("score", 0.0)))
+                else:
+                    x1, y1, x2, y2 = det.bbox
+                    label = det.label
+                    confidence = float(det.confidence)
                 draw.rectangle([x1, y1, x2, y2], outline=(239, 68, 68), width=3)
-                caption = f"{det.label} {det.confidence:.2f}"
+                caption = f"{label} {confidence:.2f}"
                 draw.rectangle([x1, max(0, y1 - 22), min(pil_img.width, x1 + 130), y1], fill=(220, 38, 38))
                 draw.text((x1 + 4, max(0, y1 - 19)), caption, fill=(255, 255, 255))
             canvas = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
@@ -520,6 +527,22 @@ class VisionService:
         if frame is None or frame.size == 0:
             raise ValueError("图片像素解码失败")
         return frame
+
+    @staticmethod
+    def decode_jpeg_bytes(raw: bytes) -> np.ndarray:
+        """Decode only complete JPEG payloads accepted by browser camera ingress."""
+        if not raw:
+            raise ValueError("文件内容为空")
+        if len(raw) < 4 or raw[:2] != b"\xff\xd8" or raw[-2:] != b"\xff\xd9":
+            raise ValueError("摄像头输入必须为完整 JPEG 图像")
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.format != "JPEG":
+                    raise ValueError("摄像头输入必须为 JPEG 图像")
+                img.verify()
+        except Exception as exc:
+            raise ValueError("图片无法解码或已损坏") from exc
+        return VisionService.decode_image_bytes(raw)
 
     def invalidate_cache(self) -> None:
         with self._lock:

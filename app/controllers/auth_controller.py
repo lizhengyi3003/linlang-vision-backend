@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from app.controllers.deps import get_container, optional_user, require_user
 from app.services.security_service import AuthUser, SESSION_COOKIE
+from app.services.personnel_service import CAPABILITIES as PERSONNEL_CAPABILITIES
 
 router = APIRouter()
 
@@ -168,9 +169,7 @@ def api_me(request: Request, actor: AuthUser = Depends(require_user)):
 @router.get("/api/me")
 def api_compat_me(actor: AuthUser = Depends(require_user)):
     """PR5 projection over the current app identity; never creates a legacy session."""
-    from app.services.personnel_service import CAPABILITIES
-
-    permissions = CAPABILITIES.get(actor.role)
+    permissions = PERSONNEL_CAPABILITIES.get(actor.role)
     if permissions is None:
         raise HTTPException(status_code=403, detail="当前账号角色不受支持")
     return {

@@ -1,0 +1,32 @@
+# PR #5 live compatibility adapter
+
+This adapter exposes the current app's alert review, camera snapshot/frame/history,
+and EventSource contracts over the app's own SQLite entities and services. It does
+not attach the legacy backend router or claim that a browser camera is a physical
+camera. Browser JPEG messages create a `lan_camera` task owned by the authenticated
+user and pass through `ScreeningService.process_camera_frame`; a face result is a
+YuNet detection only, not an identity match. Object mode returns unavailable when
+the currently configured model cannot be resolved. Template rebuild remains HTTP
+503 because this app has no identity-template training/rebuild pipeline.
+
+Camera snapshots always provide array-valued `size`, `faces`, and `detections`,
+including the offline/no-frame state. Frames and history are selected only from
+tasks owned by the current user. WebSocket ingress accepts binary JPEG data up to
+2 MiB, rejects dimensions above 1280x720, and processes at most one frame per
+0.2 seconds per connection. Every malformed, non-binary, oversized, dimension-
+rejected, or rate-limited frame receives a small `frame_ack` with `status=dropped`
+so the one-in-flight browser sender can continue; dropped counts are updated
+under the live-service lock. The server registers the camera socket in
+`PresenceHub`. Session revocation synchronously stops the owned task before the
+socket-close callback is scheduled, while `on_close` retries cleanup if the
+first stop did not complete.
+
+`/api/events/live` is a bounded snapshot observer, not a replay log. The initial
+snapshot and subsequent snapshots use unnamed SSE `data:` messages for the fixed
+frontend's default `EventSource.onmessage` handler. Revocation uses the named
+`revoked` event. Queue overflow discards stale notifications, emits a complete
+snapshot marked `reset_required`, then closes. The subscriber is removed both by
+the generator's `finally` block and the response background cleanup, which is
+idempotent. Synthetic HTTP and loopback Tornado tests exercise protocol and
+ownership semantics without loading a detector, physical camera, or production
+service; those real-device/model end-to-end behaviors remain unverified.
