@@ -102,7 +102,10 @@ class PersonnelHTTPTests(unittest.TestCase):
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()["id"], str(self.admin_id))
         self.assertEqual(me.json()["role_id"], "admin")
-        self.assertEqual(set(me.json()["permissions"]), {"subjects.read", "subjects.write", "accounts.manage"})
+        self.assertEqual(me.json()["permissions"], sorted({
+            "subjects.read", "subjects.write", "accounts.manage",
+            "camera.read", "camera.publish", "alerts.read", "alerts.review",
+        }))
         self.assertEqual(self.client.get("/api/auth/me").status_code, 200)
         logout = self.client.post("/api/logout")
         self.assertEqual(logout.status_code, 200)

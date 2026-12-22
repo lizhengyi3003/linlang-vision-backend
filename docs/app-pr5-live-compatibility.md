@@ -17,6 +17,16 @@ unchanged, and the stack workflow has no artifact-pack job. After PR #41 merges,
 PR #42 should be retargeted to `main` and checked through the normal backend
 workflow.
 
+Both `POST /api/login` and `GET /api/me` return the same PR #5 identity with
+a string `id`, `username`, `role`, `role_id` and sorted `permissions` from
+`LiveService.permissions`. The browser uses the HttpOnly session cookie.
+Neither compatibility response includes a session token. Both roles can read
+subjects, read and publish camera frames, and read alerts. Only admins can
+write subjects, manage accounts and review alerts. These fields enable the
+frontend gates on first login and refresh. Each service still checks access.
+Unsupported roles receive 403 and a newly issued rejected session is revoked.
+Native `/api/auth/login` and `/api/auth/me` retain their existing formats.
+
 Camera snapshots always provide array-valued `size`, `faces`, and `detections`,
 including the offline/no-frame state. Frames and history are selected only from
 tasks owned by the current user. WebSocket ingress accepts binary JPEG data up to

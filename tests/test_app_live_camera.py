@@ -9,6 +9,7 @@ import math
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -55,6 +56,68 @@ class LiveCameraHTTPTests(unittest.TestCase):
         self.container.shutdown()
         self.env.stop()
         self.tmp.cleanup()
+
+    def test_compat_login_and_refresh_expose_exact_live_permissions(self):
+        with self.container.db.session() as db:
+            db.add(User(username="operator", role="officer", enabled=True,
+                        password_hash=self.container.security.hash_password("operator-pass")))
+        for username, password, role, expected in (
+            ("admin", "admin123456", "admin",
+             {"subjects.read", "subjects.write", "accounts.manage", "alerts.read",
+              "alerts.review", "camera.read", "camera.publish"}),
+            ("operator", "operator-pass", "officer",
+             {"subjects.read", "alerts.read", "camera.read", "camera.publish"}),
+        ):
+            with self.subTest(role=role), TestClient(self.client.app) as client:
+                login = client.post("/api/login", json={"username": username, "password": password})
+                self.assertEqual(login.status_code, 200)
+                self.assertIn("httponly", login.headers["set-cookie"].lower())
+                actor = self.container.security.get_user_by_token(client.cookies["smuggling_session"])
+                self.assertIsNotNone(actor)
+                self.assertEqual(set(login.json()), {"id", "username", "role", "role_id", "permissions"})
+                identity = login.json()
+                self.assertEqual(identity, client.get("/api/me").json())
+                self.assertEqual(identity["id"], str(actor.id))
+                self.assertEqual(identity["username"], username)
+                self.assertEqual((identity["role"], identity["role_id"]), (role, role))
+                permissions = identity["permissions"]
+                self.assertEqual(permissions, sorted(expected))
+                # PR #5 bindEvents and the two page gates.
+                self.assertTrue("camera.read" in permissions or "alerts.read" in permissions)
+                for path in ("/api/camera", "/api/alerts/counts"):
+                    self.assertEqual(client.get(path).status_code, 200)
+                if role == "officer":
+                    denied = client.put("/api/alerts/missing/review",
+                                        json={"state": "confirmed", "revision": 1})
+                    self.assertEqual(denied.status_code, 403)
+                    self.assertEqual(client.post("/api/subjects", json={"label": "x"}).status_code, 403)
+
+    def test_compat_unknown_role_denied_on_refresh_and_login(self):
+        # SQLite currently limits stored roles. Simulate a future auth provider
+        # while still creating a real, distinct session for the login attempt.
+        security = self.container.security
+        with patch.object(security, "get_user_by_token", return_value=replace(self.actor, role="future")):
+            self.assertEqual(self.client.get("/api/me").status_code, 403)
+        issued, _ = security.authenticate("admin", "admin123456")
+        with TestClient(self.client.app) as client, patch.object(
+            security, "authenticate", return_value=(replace(issued, role="future"), "")
+        ):
+            response = client.post("/api/login", json={"username": "admin", "password": "admin123456"})
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("smuggling_session", client.cookies)
+        self.assertIsNone(security.get_user_by_token(issued.session_token))
+        self.assertEqual(security.get_user_by_token(self.actor.session_token), self.actor)
+
+    def test_native_login_keeps_native_identity_and_cookie(self):
+        login = self.client.post("/api/auth/login", json={"username": "admin", "password": "admin123456"})
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(set(login.json()), {"id", "username", "role", "role_label", "token"})
+        self.assertIs(type(login.json()["id"]), int)
+        self.assertTrue(login.json()["token"] == self.client.cookies["smuggling_session"])
+        native = self.client.get("/api/auth/me").json()
+        self.assertEqual(native["id"], login.json()["id"])
+        self.assertTrue(native["is_admin"])
+        self.assertNotIn("permissions", native)
 
     def test_camera_empty_mode_and_owner_isolation_contract(self):
         empty = self.client.get("/api/camera")

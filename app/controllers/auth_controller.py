@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from app.controllers.deps import get_container, optional_user, require_user
 from app.services.security_service import AuthUser, SESSION_COOKIE
-from app.services.personnel_service import CAPABILITIES as PERSONNEL_CAPABILITIES
+from app.services.live_service import LiveService
 
 router = APIRouter()
 
@@ -113,12 +113,27 @@ def admin_annotations_page(request: Request):
 
 
 @router.post("/api/auth/login")
-@router.post("/api/login")
 def api_login(payload: LoginPayload, request: Request, response: Response):
+    return _login(payload, request, response, compat=False)
+
+
+@router.post("/api/login")
+def api_compat_login(payload: LoginPayload, request: Request, response: Response):
+    return _login(payload, request, response, compat=True)
+
+
+def _login(payload: LoginPayload, request: Request, response: Response, *, compat: bool):
     container = get_container(request)
     user, err = container.security.authenticate(payload.username, payload.password)
     if user is None:
         raise HTTPException(status_code=401, detail=err or "登录失败")
+    if compat:
+        try:
+            identity = _compat_identity(user)
+        except HTTPException:
+            # authenticate has already issued this session. Revoke only it.
+            container.security.logout(user.session_token)
+            raise
     response.set_cookie(
         key=SESSION_COOKIE,
         value=user.session_token,
@@ -128,6 +143,8 @@ def api_login(payload: LoginPayload, request: Request, response: Response):
         path="/",
         secure=container.settings.session_cookie_secure,
     )
+    if compat:
+        return identity
     return {
         "id": user.id,
         "username": user.username,
@@ -169,7 +186,11 @@ def api_me(request: Request, actor: AuthUser = Depends(require_user)):
 @router.get("/api/me")
 def api_compat_me(actor: AuthUser = Depends(require_user)):
     """PR5 projection over the current app identity; never creates a legacy session."""
-    permissions = PERSONNEL_CAPABILITIES.get(actor.role)
+    return _compat_identity(actor)
+
+
+def _compat_identity(actor: AuthUser):
+    permissions = LiveService.permissions(actor.role)
     if permissions is None:
         raise HTTPException(status_code=403, detail="当前账号角色不受支持")
     return {
