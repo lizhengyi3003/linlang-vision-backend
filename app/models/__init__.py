@@ -1,7 +1,13 @@
 """数据模型导出。"""
 from .database import Base, DatabaseManager
 from .entities import (
+    AppPersonnelSchema,
     AgentMessage,
+    ArchivePhoto,
+    ArchiveProfile,
+    ArchiveSubject,
+    ArchiveTag,
+    ArchiveTerm,
     AnnotationSample,
     AuditLog,
     ChannelPresence,
@@ -20,6 +26,12 @@ from .entities import (
 __all__ = [
     "Base",
     "DatabaseManager",
+    "AppPersonnelSchema",
+    "ArchiveSubject",
+    "ArchiveTerm",
+    "ArchiveProfile",
+    "ArchiveTag",
+    "ArchivePhoto",
     "User",
     "UserSession",
     "ChannelPresence",

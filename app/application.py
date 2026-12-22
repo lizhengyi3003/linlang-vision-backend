@@ -22,6 +22,7 @@ from app.controllers import (
     auth_controller,
     flow_controller,
     office_controller,
+    personnel_controller,
     screen_controller,
     screening_controller,
 )
@@ -147,6 +148,7 @@ def create_fastapi_app(container: AppContainer | None = None) -> FastAPI:
         agent_controller.router,
         screen_controller.router,
         admin_controller.router,
+        personnel_controller.router,
     ):
         fastapi_app.include_router(router)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from uuid import uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -46,6 +46,82 @@ class UserSession(Base):
     expires_at: Mapped[float] = mapped_column(Float, nullable=False, index=True)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[float] = mapped_column(Float, nullable=False, default=now_ts)
+
+
+class AppPersonnelSchema(Base):
+    """Version marker for additive app-native archive schema changes."""
+
+    __tablename__ = "app_personnel_schema"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ArchiveSubject(Base):
+    """App-native personnel/object archive, isolated from legacy backend DB."""
+
+    __tablename__ = "archive_subjects"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="face", server_default="face")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, nullable=False, default=now_ts)
+    updated_at: Mapped[float] = mapped_column(Float, nullable=False, default=now_ts, index=True)
+
+    __table_args__ = (
+        CheckConstraint("mode IN ('face', 'object')", name="ck_archive_subject_mode"),
+    )
+
+
+class ArchiveTerm(Base):
+    __tablename__ = "archive_terms"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("archive_terms.id", ondelete="RESTRICT"))
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('person_type', 'department', 'position', 'tag')", name="ck_archive_term_kind"),
+        CheckConstraint("kind = 'department' OR parent_id IS NULL", name="ck_archive_term_parent_kind"),
+        CheckConstraint("parent_id IS NULL OR parent_id <> id", name="ck_archive_term_not_self_parent"),
+        Index("uq_archive_term_name", "kind", func.coalesce(parent_id, ""), "name_key", unique=True),
+    )
+
+
+class ArchiveProfile(Base):
+    __tablename__ = "archive_profiles"
+    subject_id: Mapped[str] = mapped_column(ForeignKey("archive_subjects.id", ondelete="CASCADE"), primary_key=True)
+    external_code: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    person_type_id: Mapped[str | None] = mapped_column(ForeignKey("archive_terms.id", ondelete="RESTRICT"))
+    department_id: Mapped[str | None] = mapped_column(ForeignKey("archive_terms.id", ondelete="RESTRICT"))
+    position_id: Mapped[str | None] = mapped_column(ForeignKey("archive_terms.id", ondelete="RESTRICT"))
+
+
+class ArchiveTag(Base):
+    __tablename__ = "archive_tags"
+    subject_id: Mapped[str] = mapped_column(ForeignKey("archive_subjects.id", ondelete="CASCADE"), primary_key=True)
+    tag_id: Mapped[str] = mapped_column(ForeignKey("archive_terms.id", ondelete="RESTRICT"), primary_key=True)
+
+
+class ArchivePhoto(Base):
+    __tablename__ = "archive_photos"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    subject_id: Mapped[str] = mapped_column(ForeignKey("archive_subjects.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(160), nullable=False)
+    relative_path: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[float] = mapped_column(Float, nullable=False, default=now_ts)
+
+    __table_args__ = (
+        Index("uq_archive_photo_digest", "subject_id", "digest", unique=True),
+    )
 
 
 class ChannelPresence(Base):
