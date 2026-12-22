@@ -2,7 +2,7 @@ name: Backend CI and release
 
 on:
   pull_request:
-    branches: [main, feat/app-personnel-pr5-20261222]
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
