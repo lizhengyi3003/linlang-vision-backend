@@ -21,6 +21,12 @@ under the live-service lock. The server registers the camera socket in
 socket-close callback is scheduled, while `on_close` retries cleanup if the
 first stop did not complete.
 
+Camera state follows the fixed PR #5 Dashboard gate: an active task with an
+actual processed frame is `online`; an active task with no frame yet is
+`awaiting_frame`; no task or any terminal task projects to `offline`. Only
+`online` enables the Dashboard preview and live controls, so an active task
+without a processed frame cannot appear ready.
+
 `/api/events/live` is a bounded snapshot observer, not a replay log. The initial
 snapshot and subsequent snapshots use unnamed SSE `data:` messages for the fixed
 frontend's default `EventSource.onmessage` handler. Revocation uses the named

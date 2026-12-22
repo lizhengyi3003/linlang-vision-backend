@@ -249,7 +249,11 @@ class CameraIngestWebSocketTests(unittest.TestCase):
                 self.assertEqual(second_ack["version"], 2)
 
                 snapshot = self.container.live.camera_snapshot(self.actor)
-                self.assertEqual(snapshot["state"], "running")
+                self.assertEqual(snapshot["state"], "online")
+                # Match the fixed PR #5 Dashboard.vue consumer exactly: preview
+                # and the live controls are enabled only by this projection.
+                dashboard_online = snapshot.get("state") == "online"
+                self.assertTrue(dashboard_online)
                 self.assertEqual(snapshot["mode"], "face")
                 self.assertEqual(snapshot["size"], [64, 32])
                 self.assertEqual(snapshot["received"], 2)

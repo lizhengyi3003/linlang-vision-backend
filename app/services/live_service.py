@@ -190,9 +190,14 @@ class LiveService:
                   for name, value in model_status.get("modes", {}).items()}
         session_snapshot = {"id": task.id, "state": task.status, "mode": mode,
                             "started_at": task.started_at, "ended_at": task.ended_at} if task else None
+        # The fixed PR #5 Dashboard enables preview and live controls only for
+        # `camera.state === "online"`. A task becomes online only after an
+        # actual processed frame is available; active-without-frame and
+        # terminal task states remain non-online.
+        camera_state = "online" if is_active and frame else "awaiting_frame" if is_active else "offline"
         return {
             "id": "laptop",
-            "state": ("running" if is_active and frame else "awaiting_frame" if is_active else task.status),
+            "state": camera_state,
             "vision": {"state": "ready" if frame else "unknown"},
             "frame_version": frame["version"] if frame else None,
             "faces": frame["faces"] if frame else [],
