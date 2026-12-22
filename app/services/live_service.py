@@ -158,13 +158,13 @@ class LiveService:
         active = self.screening.active_camera_task_ids() if self.screening is not None else set()
         task = next((row for row in rows if row.id in active), rows[0] if rows else None)
         if task is None:
-            return self._empty_camera_snapshot()
+            return self._empty_camera_snapshot(self.selected_camera_mode(actor.id))
         with self._camera_lock:
             frame = self._camera_frames.get(task.id)
             if frame:
                 mode = frame["mode"]
             elif task.id in active:
-                mode = self.screening.camera_task_mode(task.id) or "unknown"
+                mode = self.screening.camera_task_mode(task.id) or self.selected_camera_mode(actor.id)
             elif task.model_tier == "YuNet":
                 mode = "face"
             elif task.model_tier:
@@ -174,7 +174,9 @@ class LiveService:
                 # detection payload that contains no mode field.
                 mode = "object"
             else:
-                mode = "unknown"
+                mode = self.selected_camera_mode(actor.id)
+        if mode not in {"face", "object"}:
+            mode = self.selected_camera_mode(actor.id)
         is_active = task.id in active
         now = time.time()
         duration = max(0.0, (now - task.started_at) if is_active else
@@ -185,9 +187,12 @@ class LiveService:
         elapsed = (frame["last_monotonic"] - frame["first_monotonic"]) if frame else 0
         fps = ((frame["received"] - 1) / elapsed) if frame and elapsed > 0 else None
         model_status = self.screening.vision.model_status_summary() if self.screening else {}
-        models = {name: {"tier": value.get("tier"), "version": value.get("version_name"),
-                         "ready": bool(value.get("ready"))}
-                  for name, value in model_status.get("modes", {}).items()}
+        mode_status = model_status.get("modes", {})
+        yunet_status = model_status.get("yunet", {})
+        models = {
+            "face": "ready" if yunet_status.get("ready") else "unknown",
+            "object": "ready" if mode_status.get("lan_camera", {}).get("ready") else "unknown",
+        }
         session_snapshot = {"id": task.id, "state": task.status, "mode": mode,
                             "started_at": task.started_at, "ended_at": task.ended_at} if task else None
         # The fixed PR #5 Dashboard enables preview and live controls only for
@@ -198,7 +203,7 @@ class LiveService:
         return {
             "id": "laptop",
             "state": camera_state,
-            "vision": {"state": "ready" if frame else "unknown"},
+            "vision": "ready" if frame else "unknown",
             "frame_version": frame["version"] if frame else None,
             "faces": frame["faces"] if frame else [],
             "detections": frame["detections"] if frame else [],
@@ -207,16 +212,18 @@ class LiveService:
             "received": frame["received"] if frame else 0,
             "processed": task.processed_items,
             "dropped": frame["dropped"] if frame else self._camera_drops.get(task.id, 0),
-            "fps": self._finite_number(fps), "latency_ms": latencies[-1] if latencies else None,
+            "fps": self._finite_number(fps) or 0.0, "latency_ms": latencies[-1] if latencies else None,
             "p95_ms": p95, "duration_s": duration, "last_session": session_snapshot,
         }
 
     @staticmethod
-    def _empty_camera_snapshot() -> dict:
-        return {"id": "laptop", "state": "offline", "vision": {"state": "unknown"},
-                "frame_version": None, "faces": [], "detections": [], "mode": "unknown",
-                "models": {}, "size": [], "received": 0, "processed": 0, "dropped": 0,
-                "fps": None, "latency_ms": None, "p95_ms": None, "duration_s": 0.0,
+    def _empty_camera_snapshot(mode: str = "face") -> dict:
+        safe_mode = mode if mode in {"face", "object"} else "face"
+        return {"id": "laptop", "state": "offline", "vision": "unknown",
+                "frame_version": None, "faces": [], "detections": [], "mode": safe_mode,
+                "models": {"face": "unknown", "object": "unknown"},
+                "size": [], "received": 0, "processed": 0, "dropped": 0,
+                "fps": 0.0, "latency_ms": None, "p95_ms": None, "duration_s": 0.0,
                 "last_session": None}
 
     def camera_history(self, actor: AuthUser, *, start: float | None, end: float | None) -> list[dict]:

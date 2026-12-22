@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -63,7 +64,28 @@ class LiveCameraHTTPTests(unittest.TestCase):
         self.assertEqual(camera["size"], [])
         self.assertEqual(camera["faces"], [])
         self.assertEqual(camera["detections"], [])
+        self.assertIn(camera["mode"], {"face", "object"})
+        self.assertIsInstance(camera["vision"], str)
+        self.assertEqual(set(camera["models"]), {"face", "object"})
+        self.assertTrue(all(isinstance(value, str) for value in camera["models"].values()))
+        self.assertIsInstance(camera["fps"], (int, float))
+        self.assertTrue(math.isfinite(camera["fps"]))
         self.assertEqual(self.client.get("/api/camera/frame").status_code, 404)
+
+        # The initial active snapshot has a supported mode and finite metrics
+        # even before the first frame; it must remain non-online until a frame.
+        with patch.object(self.container.vision, "yunet_status", return_value={"ready": True}):
+            task = self.container.screening.start_camera_screening(
+                self.actor, camera_source="synthetic-awaiting-frame", open_stream=False,
+                detection_mode="face")
+        awaiting = self.client.get("/api/camera").json()
+        self.assertEqual(awaiting["state"], "awaiting_frame")
+        self.assertEqual(awaiting["mode"], "face")
+        self.assertIsInstance(awaiting["fps"], (int, float))
+        self.assertTrue(math.isfinite(awaiting["fps"]))
+        self.container.screening.stop_camera_screening(task["id"])
+        with self.container.db.session() as db:
+            db.delete(db.get(ScreeningTask, task["id"]))
 
         self.assertEqual(self.client.put("/api/camera/mode", json={"mode": "bogus"}).status_code, 422)
         with patch.object(self.container.screening, "set_active_camera_mode",
@@ -101,6 +123,9 @@ class LiveCameraHTTPTests(unittest.TestCase):
             self.assertEqual(own["faces"], [])
             self.assertEqual(own["detections"], [])
             self.assertEqual(own["size"], [])
+            self.assertIn(own["mode"], {"face", "object"})
+            self.assertIsInstance(own["fps"], (int, float))
+            self.assertTrue(math.isfinite(own["fps"]))
             self.assertEqual(officer_client.get("/api/camera/frame").status_code, 404)
             history = officer_client.get("/api/camera/history")
             self.assertEqual(history.status_code, 200, history.text)
@@ -254,6 +279,11 @@ class CameraIngestWebSocketTests(unittest.TestCase):
                 # and the live controls are enabled only by this projection.
                 dashboard_online = snapshot.get("state") == "online"
                 self.assertTrue(dashboard_online)
+                self.assertIsInstance(snapshot["fps"], (int, float))
+                self.assertTrue(math.isfinite(snapshot["fps"]))
+                self.assertIn(snapshot["mode"], {"face", "object"})
+                self.assertIsInstance(snapshot["vision"], str)
+                self.assertEqual(set(snapshot["models"]), {"face", "object"})
                 self.assertEqual(snapshot["mode"], "face")
                 self.assertEqual(snapshot["size"], [64, 32])
                 self.assertEqual(snapshot["received"], 2)

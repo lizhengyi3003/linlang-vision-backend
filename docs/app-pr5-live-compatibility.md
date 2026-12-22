@@ -26,6 +26,12 @@ actual processed frame is `online`; an active task with no frame yet is
 `awaiting_frame`; no task or any terminal task projects to `offline`. Only
 `online` enables the Dashboard preview and live controls, so an active task
 without a processed frame cannot appear ready.
+All states include a finite numeric `fps` (zero until two processed frames
+establish a rate) and a supported `face` or `object` mode (the per-user selected
+mode, defaulting to `face`, before a task exists). `vision` is a string and
+`models` is a `{face, object}` map of string readiness values, matching the fixed
+frontend type; the current page derives its displayed model state from the
+separate service-status contract.
 
 `/api/events/live` is a bounded snapshot observer, not a replay log. The initial
 snapshot and subsequent snapshots use unnamed SSE `data:` messages for the fixed
