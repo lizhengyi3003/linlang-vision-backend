@@ -9,6 +9,13 @@ YuNet detection only, not an identity match. Object mode returns unavailable whe
 the currently configured model cannot be resolved. Template rebuild remains HTTP
 503 because this app has no identity-template training/rebuild pipeline.
 
+PR #42 is temporarily stacked on `feat/app-personnel-pr5-20261222` while the
+personnel compatibility work in PR #41 is its base. The backend workflow therefore
+allows that exact pull-request target in addition to `main`, so the stacked source
+gets the normal hosted check. The `push` and main-only packaging gates are
+unchanged; after PR #41 merges, PR #42 should be retargeted to `main` and checked
+again through the normal workflow.
+
 Camera snapshots always provide array-valued `size`, `faces`, and `detections`,
 including the offline/no-frame state. Frames and history are selected only from
 tasks owned by the current user. WebSocket ingress accepts binary JPEG data up to
