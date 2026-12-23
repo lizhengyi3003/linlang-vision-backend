@@ -174,9 +174,10 @@ class CameraIngestWebSocketHandler(tornado.websocket.WebSocketHandler):
             self.close(code=4001, reason="unauthorized")
             return
         try:
+            mode = self.container.live.selected_camera_mode(self.actor.id)
             started = self.container.screening.start_browser_camera(
                 self.actor, source=f"browser-camera-user-{self.actor.id}",
-                detection_mode=self.container.live.selected_camera_mode(self.actor.id))
+                detection_mode=mode)
             self.task_id = started["id"]
             # Close the auth/open race: if the session was revoked while the
             # task was being created, do not leave an unauthenticated task live.
@@ -192,7 +193,7 @@ class CameraIngestWebSocketHandler(tornado.websocket.WebSocketHandler):
             )
             self._registered = True
             self.write_message(json.dumps({"type": "camera_status", "task_id": self.task_id,
-                                           "state": "running", "mode": started.get("mode", "face")}))
+                                           "state": "running", "mode": mode}))
         except (ValueError, RuntimeError) as exc:
             self.write_message(json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False))
             self.close(code=1013, reason="camera_unavailable")
@@ -234,8 +235,9 @@ class CameraIngestWebSocketHandler(tornado.websocket.WebSocketHandler):
             self._ack_frame(sequence, "dropped", "invalid_jpeg_or_dimensions")
             return
         try:
-            result = self.container.screening.process_camera_frame(self.task_id, frame)
-            version = self.container.live.camera_frame(self.actor, None)[1]
+            task_id = self.task_id
+            result = self.container.screening.process_camera_frame(task_id, frame)
+            version = self.container.live.camera_frame(self.actor, None, task_id=task_id)[1]
             self.write_message(json.dumps({"type": "frame_ack", "sequence": sequence,
                                            "status": "processed", "version": version,
                                            "processed": result["processed_items"]}, separators=(",", ":")))

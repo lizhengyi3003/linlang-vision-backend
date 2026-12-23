@@ -44,6 +44,7 @@ class LiveService:
         self.screening = None
         self._camera_lock = threading.RLock()
         self._camera_modes: dict[int, str] = {}
+        self._frame_version = 0
         self._camera_frames: OrderedDict[str, dict] = OrderedDict()
         self._camera_drops: OrderedDict[str, int] = OrderedDict()
 
@@ -105,8 +106,11 @@ class LiveService:
             samples.append(max(0.0, float(latency_ms)))
             count = (prior["received"] if prior else 0) + 1
             first = prior["first_monotonic"] if prior else now
+            # Dashboard requests identify a frame by version alone. A new
+            # task may restart its counters but must not recycle a cached URL.
+            self._frame_version += 1
             self._camera_frames[task_id] = {
-                "bytes": payload, "version": count, "width": int(width), "height": int(height),
+                "bytes": payload, "version": self._frame_version, "width": int(width), "height": int(height),
                 "detections": normalized_detections, "faces": normalized_detections if mode == "face" else [],
                 "received": count, "processed": int(processed),
                 "dropped": self._camera_drops.get(task_id, 0), "first_monotonic": first,
@@ -134,38 +138,52 @@ class LiveService:
                 evicted_id, _ = self._camera_drops.popitem(last=False)
                 self._camera_frames.pop(evicted_id, None)
 
-    def camera_frame(self, actor: AuthUser, version: int | None) -> tuple[bytes, int]:
+    def _camera_task(self, actor: AuthUser, task_id: str | None = None) -> tuple[ScreeningTask | None, str | None]:
+        """Select the same owned task for a snapshot and its preview, or the sender's exact task."""
         with self.db.read_session() as session:
             self._authorize(session, actor, "camera.read")
-            task_id = session.scalar(
-                select(ScreeningTask.id).where(
-                    ScreeningTask.task_type == "lan_camera", ScreeningTask.operator_id == actor.id)
-                .order_by(ScreeningTask.started_at.desc()).limit(1)
-            )
-        if task_id is None:
+            query = select(ScreeningTask).where(
+                ScreeningTask.task_type == "lan_camera", ScreeningTask.operator_id == actor.id)
+            if task_id is not None:
+                query = query.where(ScreeningTask.id == task_id)
+            active = self.screening.active_camera_task_ids() if self.screening else set()
+            if active:
+                running = (ScreeningTask.status == "running") & ScreeningTask.id.in_(active)
+                query = query.order_by(running.desc())
+            task = session.scalar(query.order_by(ScreeningTask.started_at.desc(), ScreeningTask.id.desc()).limit(1))
+            if task is not None and task.status == "running" and task.id in active:
+                return task, self.screening.camera_task_mode(task.id)
+            return task, None
+
+    def camera_frame(self, actor: AuthUser, version: int | None, *, task_id: str | None = None) -> tuple[bytes, int]:
+        task, active_mode = self._camera_task(actor, task_id)
+        if task is None:
             raise LiveServiceError(404, "当前账号没有可读取的摄像头帧")
         with self._camera_lock:
-            frame = self._camera_frames.get(task_id)
+            frame = self._camera_frames.get(task.id)
             if frame is None or (version is not None and version != frame["version"]):
                 raise LiveServiceError(404, "当前帧不存在或版本已过期")
+            # A sender can still acknowledge work that finished during a mode
+            # switch. Public preview must wait for a matching processed frame.
+            if task_id is None and active_mode is not None and frame["mode"] != active_mode:
+                raise LiveServiceError(404, "当前模式尚无可用画面")
             return frame["bytes"], frame["version"]
 
     def camera_snapshot(self, actor: AuthUser) -> dict:
-        with self.db.read_session() as session:
-            self._authorize(session, actor, "camera.read")
-            rows = session.execute(select(ScreeningTask).where(ScreeningTask.task_type == "lan_camera")
-                                   .where(ScreeningTask.operator_id == actor.id)
-                                   .order_by(ScreeningTask.started_at.desc()).limit(20)).scalars().all()
-        active = self.screening.active_camera_task_ids() if self.screening is not None else set()
-        task = next((row for row in rows if row.id in active), rows[0] if rows else None)
+        task, active_mode = self._camera_task(actor)
         if task is None:
             return self._empty_camera_snapshot(self.selected_camera_mode(actor.id))
+        is_active = active_mode is not None
         with self._camera_lock:
             frame = self._camera_frames.get(task.id)
-            if frame:
+            received = frame["received"] if frame else 0
+            dropped = frame["dropped"] if frame else self._camera_drops.get(task.id, 0)
+            if is_active:
+                mode = active_mode
+                if frame and frame["mode"] != mode:
+                    frame = None
+            elif frame:
                 mode = frame["mode"]
-            elif task.id in active:
-                mode = self.screening.camera_task_mode(task.id) or self.selected_camera_mode(actor.id)
             elif task.model_tier == "YuNet":
                 mode = "face"
             elif task.model_tier:
@@ -178,7 +196,6 @@ class LiveService:
                 mode = self.selected_camera_mode(actor.id)
         if mode not in {"face", "object"}:
             mode = self.selected_camera_mode(actor.id)
-        is_active = task.id in active
         now = time.time()
         duration = max(0.0, (now - task.started_at) if is_active else
                        ((task.ended_at or task.started_at) - task.started_at))
@@ -208,11 +225,11 @@ class LiveService:
             "frame_version": frame["version"] if frame else None,
             "faces": frame["faces"] if frame else [],
             "detections": frame["detections"] if frame else [],
-            "mode": mode, "models": models,
+            "mode": mode if is_active else self.selected_camera_mode(actor.id), "models": models,
             "size": [frame["width"], frame["height"]] if frame else [],
-            "received": frame["received"] if frame else 0,
+            "received": received,
             "processed": task.processed_items,
-            "dropped": frame["dropped"] if frame else self._camera_drops.get(task.id, 0),
+            "dropped": dropped,
             "fps": self._finite_number(fps) or 0.0, "latency_ms": latencies[-1] if latencies else None,
             "p95_ms": p95, "duration_s": duration, "last_session": session_snapshot,
         }
@@ -260,10 +277,13 @@ class LiveService:
         return token, channel
 
     def iter_sse(self, actor: AuthUser, token: str, channel):
+        def subscribed() -> bool:
+            return self.presence.live_subscription_active(token, actor.id, channel)
+
         try:
             event = {}
             while True:
-                if event.get("event") == "revoked":
+                if event.get("event") == "revoked" or not subscribed():
                     yield "event: revoked\ndata: {}\n\n"
                     return
                 try:
@@ -274,9 +294,15 @@ class LiveService:
                 reset = event.get("event") == "reset-required"
                 if reset:
                     data["reset_required"] = True
+                message = "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                # The hub can disconnect a stream while its snapshot is being
+                # assembled, even when the underlying login remains valid.
+                if not subscribed():
+                    yield "event: revoked\ndata: {}\n\n"
+                    return
                 # Only an unnamed message reaches the browser's onmessage timer.
                 refresh_at = time.monotonic() + 5.0
-                yield "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                yield message
                 if reset:
                     return
 

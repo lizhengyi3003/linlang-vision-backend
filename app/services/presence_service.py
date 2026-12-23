@@ -55,6 +55,11 @@ class PresenceHub:
         with self._lock:
             return self._live_subscribers.pop(token, None) is not None
 
+    def live_subscription_active(self, token: str, user_id: int, channel: queue.Queue) -> bool:
+        with self._lock:
+            entry = self._live_subscribers.get(token)
+            return entry is not None and entry[0] == user_id and entry[1] is channel
+
     def publish_live_event(self, event: dict[str, Any]) -> int:
         with self._lock:
             subscribers = [channel for _, channel in self._live_subscribers.values()]
@@ -81,12 +86,15 @@ class PresenceHub:
         with self._lock:
             channels = [(token, channel) for token, (owner, channel) in self._live_subscribers.items()
                         if owner == user_id]
-        for token, channel in channels:
+            # Revocation is terminal even if a pending notification or queue
+            # overflow wins the race with the wake-up message below.
+            for token, _ in channels:
+                del self._live_subscribers[token]
+        for _, channel in channels:
             try:
                 channel.put_nowait({"event": "revoked", "reason": reason[:160]})
             except queue.Full:
-                with self._lock:
-                    self._live_subscribers.pop(token, None)
+                pass  # A full queue already wakes the reader.
         return len(channels)
 
     def set_metrics_provider(self, provider: Callable[[], dict[str, Any]]) -> None:

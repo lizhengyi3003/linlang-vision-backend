@@ -10,6 +10,7 @@ import os
 import queue
 import tempfile
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -203,6 +204,115 @@ class LiveCameraHTTPTests(unittest.TestCase):
         own = self.client.get("/api/camera").json()
         self.assertEqual(own["size"], [64, 32])
         self.assertEqual(own["faces"][0]["bbox"], [1, 2, 20, 24])
+
+    def _start_preview(self, width):
+        with patch.object(self.container.vision, "yunet_status", return_value={"ready": True}):
+            task = self.container.screening.start_camera_screening(
+                self.actor, camera_source="synthetic-preview", open_stream=False, detection_mode="face")
+        frame = jpeg_bytes(width, 32)
+        self.container.live.record_camera_frame(
+            task["id"], frame_b64="data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii"),
+            width=width, height=32, detections=[], latency_ms=2.0, processed=1, mode="face")
+        return task["id"], frame
+
+    def test_preview_and_frame_choose_same_active_task_over_newer_history(self):
+        active_id, expected = self._start_preview(32)
+        newer_id, _ = self._start_preview(64)
+        self.container.screening.stop_camera_screening(newer_id)
+        snapshot = self.client.get("/api/camera").json()
+        self.assertEqual(snapshot["state"], "online")
+        self.assertEqual(snapshot["last_session"]["id"], active_id)
+        self.assertEqual(snapshot["size"], [32, 32])
+        preview = self.client.get("/api/camera/frame", params={"v": snapshot["frame_version"]})
+        self.assertEqual(preview.status_code, 200)
+        self.assertTrue(preview.content == expected, "preview came from another task")
+        self.assertTrue(self.client.get("/api/camera/frame").content == expected)
+
+    def test_new_camera_session_cannot_reuse_previous_frame_version(self):
+        old_id, _ = self._start_preview(32)
+        previous = self.client.get("/api/camera").json()["frame_version"]
+        self.container.screening.stop_camera_screening(old_id)
+        new_id, expected = self._start_preview(48)
+        snapshot = self.client.get("/api/camera").json()
+        self.assertEqual(snapshot["last_session"]["id"], new_id)
+        self.assertEqual(snapshot["received"], 1)
+        self.assertEqual(self.client.get("/api/camera/frame", params={"v": previous}).status_code, 404)
+        self.assertNotEqual(snapshot["frame_version"], previous)
+        frame = self.client.get("/api/camera/frame", params={"v": snapshot["frame_version"]})
+        self.assertEqual(frame.status_code, 200)
+        self.assertEqual(frame.content, expected)
+
+    def test_offline_mode_selection_does_not_relabel_the_last_session(self):
+        old_id, _ = self._start_preview(32)
+        self.container.screening.stop_camera_screening(old_id)
+        with patch.object(self.container.vision, "resolve_active_model", return_value=SimpleNamespace(ready=True)):
+            response = self.client.put("/api/camera/mode", json={"mode": "object"})
+        self.assertEqual(response.status_code, 200, response.text)
+        snapshot = self.client.get("/api/camera").json()
+        self.assertEqual(snapshot["state"], "offline")
+        self.assertEqual(snapshot["mode"], "object")
+        self.assertEqual(snapshot["last_session"]["mode"], "face")
+
+    def test_camera_switch_waits_for_a_frame_from_the_selected_mode(self):
+        task_id, _ = self._start_preview(32)
+        old = self.client.get("/api/camera").json()
+        with patch.object(self.container.vision, "resolve_active_model", return_value=SimpleNamespace(ready=True)):
+            response = self.client.put("/api/camera/mode", json={"mode": "object"})
+        self.assertEqual(response.status_code, 200)
+        waiting = self.client.get("/api/camera").json()
+        self.assertEqual((waiting["mode"], waiting["state"]), ("object", "awaiting_frame"))
+        self.assertIsNone(waiting["frame_version"])
+        self.assertEqual((waiting["size"], waiting["faces"], waiting["detections"]), ([], [], []))
+        self.assertEqual(waiting["received"], old["received"])
+        self.assertEqual(self.client.get("/api/camera/frame", params={"v": old["frame_version"]}).status_code, 404)
+        self.assertEqual(self.client.get("/api/camera/frame").status_code, 404)
+        self.container.live.record_camera_frame(
+            task_id, frame_b64="data:image/jpeg;base64," + base64.b64encode(jpeg_bytes()).decode("ascii"),
+            width=64, height=32, detections=[], latency_ms=3.0, processed=2, mode="object")
+        ready = self.client.get("/api/camera").json()
+        self.assertEqual((ready["mode"], ready["state"]), ("object", "online"))
+        self.assertNotEqual(old["frame_version"], ready["frame_version"])
+        self.assertEqual(self.client.get("/api/camera/frame", params={"v": ready["frame_version"]}).status_code, 200)
+
+    def test_revoke_takes_priority_over_pending_full_and_reset_queues(self):
+        live, hub = self.container.live, self.container.presence
+        for capacity, pending in ((2, 1), (1, 1), (1, 2)):
+            with self.subTest(capacity=capacity, pending=pending), ExitStack() as cleanup:
+                token, channel = live.subscribe_live(self.actor, capacity=capacity)
+                stream = live.iter_sse(self.actor, token, channel)
+                cleanup.callback(stream.close)
+                self.assertTrue(next(stream).startswith("data: "))
+                for _ in range(pending):
+                    hub.publish_live_event({"kind": "camera-frame"})
+                self.assertEqual(hub.revoke_live_user(self.actor.id, "disconnect"), 1)
+                hub.publish_live_event({"kind": "late"})
+                self.assertEqual(next(stream).splitlines()[0], "event: revoked")
+                with self.assertRaises(StopIteration):
+                    next(stream)
+                self.assertNotIn(token, hub._live_subscribers)
+
+    def test_revoke_before_and_during_first_snapshot_never_sends_data(self):
+        live, hub = self.container.live, self.container.presence
+        read = live.live_snapshot
+
+        def revoke_while_reading(actor):
+            data = read(actor)
+            hub.revoke_live_user(actor.id, "disconnect")
+            return data
+
+        for before in (True, False):
+            with self.subTest(before=before), ExitStack() as cleanup:
+                token, channel = live.subscribe_live(self.actor)
+                stream = live.iter_sse(self.actor, token, channel)
+                cleanup.callback(stream.close)
+                if before:
+                    hub.revoke_live_user(self.actor.id, "disconnect")
+                with patch.object(live, "live_snapshot", side_effect=revoke_while_reading) as snapshot:
+                    self.assertEqual(next(stream).splitlines()[0], "event: revoked")
+                    self.assertEqual(snapshot.call_count, 0 if before else 1)
+                with self.assertRaises(StopIteration):
+                    next(stream)
+                self.assertNotIn(token, hub._live_subscribers)
 
     def _idle_stream(self):
         live = self.container.live
@@ -426,6 +536,50 @@ class CameraIngestWebSocketTests(unittest.TestCase):
 
         patches = self._patch_face_pipeline()
         with patches[0], patches[1], patches[2], patches[3]:
+            asyncio.run(self._with_server(scenario))
+
+    def test_ingest_ack_uses_its_own_task_when_another_camera_starts(self):
+        async def scenario(url):
+            ws, task_id = await self._connect(url)
+            try:
+                newer = self.container.screening.start_camera_screening(
+                    self.actor, camera_source="second-source", open_stream=False, detection_mode="face")
+                await ws.write_message(jpeg_bytes(), binary=True)
+                message = await asyncio.wait_for(ws.read_message(), 3)
+                self.assertIsNotNone(message, f"unexpected close: {ws.close_code} {ws.close_reason}")
+                ack = json.loads(message)
+                self.assertEqual((ack["type"], ack["status"], ack["sequence"]),
+                                 ("frame_ack", "processed", 1))
+                self.container.screening.stop_camera_screening(newer["id"])
+                snapshot = self.container.live.camera_snapshot(self.actor)
+                self.assertEqual(snapshot["last_session"]["id"], task_id)
+                self.assertEqual(snapshot["state"], "online")
+                self.assertEqual(snapshot["frame_version"], ack["version"])
+            finally:
+                ws.close()
+            self.assertIsNone(await asyncio.wait_for(ws.read_message(), 3))
+
+        patches = self._patch_face_pipeline()
+        with patches[0], patches[1], patches[2], patches[3]:
+            asyncio.run(self._with_server(scenario))
+
+    def test_ingest_status_reports_selected_object_mode_on_open(self):
+        async def scenario(url):
+            headers = {"Origin": "http://127.0.0.1", "Cookie": "smuggling_session=" + self.actor.session_token}
+            ws = await tornado.websocket.websocket_connect(
+                tornado.httpclient.HTTPRequest(url, headers=headers, connect_timeout=3))
+            try:
+                status = json.loads(await asyncio.wait_for(ws.read_message(), 3))
+                self.assertEqual(status["type"], "camera_status")
+                self.assertEqual(self.container.screening.camera_task_mode(status["task_id"]), "object")
+                self.assertEqual(status["mode"], "object")
+            finally:
+                ws.close()
+                self.assertIsNone(await asyncio.wait_for(ws.read_message(), 3))
+
+        model = SimpleNamespace(ready=True, tier="YOLO11n", version_name="fixture")
+        with patch.object(self.container.vision, "resolve_active_model", return_value=model):
+            self.assertEqual(self.client.put("/api/camera/mode", json={"mode": "object"}).status_code, 200)
             asyncio.run(self._with_server(scenario))
 
     def test_ingest_rejects_png_even_when_pixels_are_decodable(self):

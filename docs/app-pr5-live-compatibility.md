@@ -39,6 +39,13 @@ under the live-service lock. The server registers the camera socket in
 socket-close callback is scheduled, while `on_close` retries cleanup if the
 first stop did not complete.
 
+Snapshot and frame requests both prefer the newest running camera task with an
+active processor for that user, then fall back to their most recent camera task.
+The WebSocket acknowledges its own task even if another camera starts.
+Frame versions are unique within a live-service instance, independent of the
+per-task received count. A version that no longer matches the selected preview
+returns 404. Versions do not persist across process restarts.
+
 Camera state follows the fixed PR #5 Dashboard gate: an active task with an
 actual processed frame is `online`; an active task with no frame yet is
 `awaiting_frame`; no task or any terminal task projects to `offline`. Only
@@ -46,7 +53,11 @@ actual processed frame is `online`; an active task with no frame yet is
 without a processed frame cannot appear ready.
 All states include a finite numeric `fps` (zero until two processed frames
 establish a rate) and a supported `face` or `object` mode (the per-user selected
-mode, defaulting to `face`, before a task exists). `vision` is a string and
+mode, defaulting to `face`, when offline). A new selection does not overwrite
+`last_session.mode`. The opening WebSocket status reports the selected mode.
+During an active mode change, a frame from the previous mode is withheld from
+the preview and the state is `awaiting_frame` until a matching frame is available.
+`vision` is a string and
 `models` is a `{face, object}` map of string readiness values, matching the fixed
 frontend type; the current page derives its displayed model state from the
 separate service-status contract.
@@ -58,8 +69,11 @@ server checks the session every 0.5 seconds and sends a newly authorized
 camera and counts snapshot every five seconds by the monotonic clock.
 Comments between snapshots do not reset the browser's 15-second timeout.
 A snapshot confirms the current view, not the arrival of another camera frame.
-Revocation uses the named
-`revoked` event. Queue overflow discards stale notifications, emits a complete
+Revocation removes the subscription under the hub lock. The generator checks
+the registration before reading a snapshot and again before yielding data. A
+revoked subscription ends with the named `revoked` event even when its queue
+was full or a reset was already pending. Queue overflow on a valid subscription
+discards stale notifications, emits a complete
 snapshot marked `reset_required`, then closes. The subscriber is removed both by
 the generator's `finally` block and the response background cleanup, which is
 idempotent. Synthetic HTTP and loopback Tornado tests exercise protocol and
