@@ -35,8 +35,10 @@ TASK_TYPE_LABELS = {
 class ActiveCameraJob:
     task_id: str
     source: str
-    model_info: ActiveModelInfo
+    model_info: ActiveModelInfo | None
     stop_event: threading.Event
+    user_id: int = 0
+    camera_mode: str = "object"
     thread: threading.Thread | None = None
 
 
@@ -54,8 +56,64 @@ class ScreeningService:
         self.vision = vision
         self.presence = presence
         self.office = office
+        self.live = None
         self._lock = threading.RLock()
         self._camera_jobs: dict[str, ActiveCameraJob] = {}
+
+    def set_live_service(self, live) -> None:
+        self.live = live
+
+    def active_camera_task_ids(self) -> set[str]:
+        with self._lock:
+            return {task_id for task_id, job in self._camera_jobs.items()
+                    if not job.stop_event.is_set() and (job.thread is None or job.thread.is_alive())}
+
+    def camera_task_mode(self, task_id: str) -> str | None:
+        with self._lock:
+            job = self._camera_jobs.get(task_id)
+            return job.camera_mode if job is not None and not job.stop_event.is_set() else None
+
+    def start_client_camera(self, actor: AuthUser, *, source: str) -> dict[str, Any]:
+        """Start a real task for authenticated browser-frame input (no physical camera claim)."""
+        with self._lock:
+            existing = next((job for job in self._camera_jobs.values()
+                             if job.user_id == actor.id and not job.stop_event.is_set()), None)
+            if existing is not None:
+                return {"id": existing.task_id, "status": "running", "source_label": existing.source,
+                        "mode": existing.camera_mode}
+        return self.start_camera_screening(actor, camera_source=source, open_stream=False, detection_mode="face")
+
+    def start_browser_camera(self, actor: AuthUser, *, source: str, detection_mode: str) -> dict[str, Any]:
+        with self._lock:
+            if any(not job.stop_event.is_set() for job in self._camera_jobs.values()):
+                raise RuntimeError("已有摄像头筛查会话正在运行")
+        return self.start_camera_screening(actor, camera_source=source, open_stream=False,
+                                           detection_mode=detection_mode)
+
+    def set_active_camera_mode(self, mode: str, *, user_id: int) -> None:
+        if mode == "face":
+            if not self.vision.yunet_status()["ready"]:
+                raise RuntimeError("人脸检测模型未就绪")
+            model_info = None
+        elif mode == "object":
+            model_info = self.vision.resolve_active_model("lan_camera")
+            if not model_info.ready:
+                raise RuntimeError("当前模式未绑定唯一有效实时模型版本")
+        else:
+            raise ValueError("不支持的摄像头检测模式")
+        with self._lock:
+            jobs = [job for job in self._camera_jobs.values() if not job.stop_event.is_set()]
+            if any(job.user_id != user_id for job in jobs):
+                raise RuntimeError("其他账号的摄像头会话正在运行")
+            if not jobs:
+                return
+            for job in jobs:
+                job.camera_mode = mode
+                job.model_info = model_info
+
+    def _sync_live_hit(self, item_id: str | None, *, detection_mode: str | None = None) -> None:
+        if item_id and self.live is not None:
+            self.live.sync_screening_item(item_id, mode=detection_mode)
 
     def _serialize_item(self, item: ScreeningItem, task: ScreeningTask | None = None) -> dict[str, Any]:
         detections = []
@@ -226,6 +284,11 @@ class ScreeningService:
                         "total": len(files),
                         "item": serialized,
                     })
+                if is_hit:
+                    # This path invokes the configured YOLO target detector, so
+                    # the alert projection can state object mode from the call
+                    # site rather than relying on DetectionBox.to_dict metadata.
+                    self._sync_live_hit(item.id, detection_mode="object")
             except Exception as exc:
                 with self.db.session() as db:
                     item = ScreeningItem(
@@ -372,6 +435,8 @@ class ScreeningService:
                             "ordinal": sampled,
                             "item": serialized,
                         })
+                    if is_hit:
+                        self._sync_live_hit(item.id, detection_mode="object")
 
                 ok_next, next_frame = cap.read()
                 frame_idx += 1
@@ -405,14 +470,25 @@ class ScreeningService:
         *,
         camera_source: str,
         open_stream: bool = True,
+        detection_mode: str = "object",
     ) -> dict[str, Any]:
         source = camera_source.strip()
         if not source:
             raise ValueError("请先填写局域网摄像头来源")
 
-        model_info = self.vision.resolve_active_model("lan_camera")
-        if not model_info.ready:
-            raise RuntimeError(f"模型未就绪：{model_info.reason}")
+        if detection_mode == "face":
+            status = self.vision.yunet_status()
+            if not status["ready"]:
+                raise RuntimeError("人脸检测模型未就绪")
+            model_info = None
+            model_tier, model_version = "YuNet", "YuNet"
+        elif detection_mode == "object":
+            model_info = self.vision.resolve_active_model("lan_camera")
+            if not model_info.ready:
+                raise RuntimeError(f"模型未就绪：{model_info.reason}")
+            model_tier, model_version = model_info.tier, model_info.version_name
+        else:
+            raise ValueError("不支持的摄像头检测模式")
 
         cap = None
         if open_stream:
@@ -428,8 +504,8 @@ class ScreeningService:
                 operator_id=actor.id,
                 operator_name=actor.username,
                 source_label=source,
-                model_tier=model_info.tier,
-                model_version=model_info.version_name,
+                model_tier=model_tier,
+                model_version=model_version,
                 status="running",
             )
             db.add(task)
@@ -438,7 +514,8 @@ class ScreeningService:
             summary = self._serialize_task(task)
 
         stop_event = threading.Event()
-        job = ActiveCameraJob(task_id=task_id, source=source, model_info=model_info, stop_event=stop_event)
+        job = ActiveCameraJob(task_id=task_id, source=source, model_info=model_info, stop_event=stop_event,
+                              user_id=actor.id, camera_mode=detection_mode)
 
         if cap is not None:
             def _worker() -> None:
@@ -473,14 +550,29 @@ class ScreeningService:
 
     def process_camera_frame(self, task_id: str, frame_bgr: np.ndarray) -> dict[str, Any]:
         """对单帧执行摄像头实时推理（锁定任务开始时的权重档位，不因中途切换权重重算）。"""
+        started = time.perf_counter()
         with self._lock:
             job = self._camera_jobs.get(task_id)
         if job is None or job.stop_event.is_set():
             raise ValueError("该摄像头实时任务未运行或已停止")
 
-        detections, info = self.vision.detect_suspect(frame_bgr, mode="lan_camera", model_info=job.model_info)
-        is_hit = len(detections) > 0
-        annotated = self.vision.annotate_frame(frame_bgr, suspects=detections)
+        with self._lock:
+            camera_mode = job.camera_mode
+            model_info_snapshot = job.model_info
+        if camera_mode == "face":
+            faces = self.vision.detect_faces_yunet(frame_bgr)
+            detections = [{"bbox": list(face.bbox), "confidence": face.confidence,
+                           "keypoints": {name: list(point) for name, point in face.keypoints.items()}}
+                          for face in faces]
+            info = {"tier": "YuNet", "version_name": "YuNet"}
+            is_hit = False  # A detected face is not an identity/target match.
+            annotated = self.vision.annotate_frame(frame_bgr, faces=faces)
+        else:
+            suspects, model_info = self.vision.detect_suspect(frame_bgr, mode="lan_camera", model_info=model_info_snapshot)
+            detections = [d.to_dict() for d in suspects]
+            info = {"tier": model_info.tier, "version_name": model_info.version_name}
+            is_hit = bool(suspects)
+            annotated = self.vision.annotate_frame(frame_bgr, suspects=suspects)
         frame_b64 = self.vision.encode_frame_b64(annotated)
 
         item_payload = None
@@ -499,7 +591,7 @@ class ScreeningService:
                     ordinal=t_row.processed_items,
                     item_label=f"{t_row.source_label} 实时帧 #{t_row.processed_items}",
                     status="hit",
-                    detections_json=json.dumps([d.to_dict() for d in detections], ensure_ascii=False),
+                    detections_json=json.dumps(detections, ensure_ascii=False),
                     capture_path=raw_rel,
                     annotated_path=ann_rel,
                 )
@@ -512,18 +604,29 @@ class ScreeningService:
                 "task_id": task_id,
                 "mode": "lan_camera",
                 "source": t_row.source_label,
-                "model_tier": info.tier,
-                "model_version": info.version_name,
+                "model_tier": info["tier"],
+                "model_version": info["version_name"],
                 "processed_items": t_row.processed_items,
                 "hit_count": t_row.hit_count,
-                "detections": [d.to_dict() for d in detections],
+                "detections": detections,
+                "faces": detections if camera_mode == "face" else None,
                 "frame_b64": frame_b64,
                 "hit_item": item_payload,
                 "observed_at": time.time(),
             }
 
         self.presence.broadcast_screening_frame(ws_payload)
+        if self.live is not None:
+            height, width = frame_bgr.shape[:2]
+            self.live.record_camera_frame(
+                task_id, frame_b64=frame_b64, width=width, height=height,
+                detections=detections,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                processed=ws_payload["processed_items"],
+                mode=camera_mode,
+            )
         if is_hit:
+            self._sync_live_hit(item_payload["id"] if item_payload else None, detection_mode=camera_mode)
             self.presence.broadcast_metrics()
         return ws_payload
 
@@ -535,6 +638,16 @@ class ScreeningService:
             if job.thread is not None and job.thread.is_alive():
                 job.thread.join(timeout=2.0)
         return self._finish_camera_task(task_id, status="stopped")
+
+    def fail_camera_screening(self, task_id: str, reason: str) -> dict[str, Any]:
+        """End a live task as failed when the frame-processing pipeline breaks."""
+        with self._lock:
+            job = self._camera_jobs.pop(task_id, None)
+        if job is not None:
+            job.stop_event.set()
+            if job.thread is not None and job.thread.is_alive():
+                job.thread.join(timeout=2.0)
+        return self._finish_camera_task(task_id, status="failed", error_message=reason[:240])
 
     def _finish_camera_task(self, task_id: str, *, status: str, error_message: str = "") -> dict[str, Any]:
         with self.db.session() as db:

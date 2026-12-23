@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import threading
 from collections import defaultdict
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from app.models.database import DatabaseManager
 from app.models.entities import ChannelPresence, now_ts
 
 BUSINESS_CHANNELS = ("office", "screening", "flow")
-ALL_WS_CHANNELS = ("office", "screening", "flow", "big_screen")
+ALL_WS_CHANNELS = ("office", "screening", "flow", "big_screen", "camera")
 
 
 @dataclass
@@ -37,6 +38,64 @@ class PresenceHub:
         self._meta: dict[Any, ConnectedClient] = {}
         self._user_handlers: dict[int, set[Any]] = defaultdict(set)
         self._metrics_provider: Callable[[], dict[str, Any]] | None = None
+        self._live_subscribers: dict[str, tuple[int, queue.Queue[dict[str, Any]]]] = {}
+
+    def subscribe_live(self, user_id: int, *, capacity: int = 16) -> tuple[str, queue.Queue[dict[str, Any]]]:
+        if capacity < 1 or capacity > 32:
+            raise ValueError("live subscription capacity must be 1..32")
+        token = __import__("secrets").token_urlsafe(18)
+        channel: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=capacity)
+        with self._lock:
+            if len(self._live_subscribers) >= 256:
+                raise RuntimeError("live subscriber limit reached")
+            self._live_subscribers[token] = (user_id, channel)
+        return token, channel
+
+    def unsubscribe_live(self, token: str) -> bool:
+        with self._lock:
+            return self._live_subscribers.pop(token, None) is not None
+
+    def live_subscription_active(self, token: str, user_id: int, channel: queue.Queue) -> bool:
+        with self._lock:
+            entry = self._live_subscribers.get(token)
+            return entry is not None and entry[0] == user_id and entry[1] is channel
+
+    def publish_live_event(self, event: dict[str, Any]) -> int:
+        with self._lock:
+            subscribers = [channel for _, channel in self._live_subscribers.values()]
+        sent = 0
+        for channel in subscribers:
+            try:
+                channel.put_nowait(event)
+                sent += 1
+            except queue.Full:
+                # The endpoint is snapshot-only, not a replay log. Replace a stale queue
+                # with a reset signal so consumers fetch a fresh HTTP snapshot.
+                try:
+                    while True:
+                        channel.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    channel.put_nowait({"event": "reset-required"})
+                except queue.Full:
+                    pass
+        return sent
+
+    def revoke_live_user(self, user_id: int, reason: str) -> int:
+        with self._lock:
+            channels = [(token, channel) for token, (owner, channel) in self._live_subscribers.items()
+                        if owner == user_id]
+            # Revocation is terminal even if a pending notification or queue
+            # overflow wins the race with the wake-up message below.
+            for token, _ in channels:
+                del self._live_subscribers[token]
+        for _, channel in channels:
+            try:
+                channel.put_nowait({"event": "revoked", "reason": reason[:160]})
+            except queue.Full:
+                pass  # A full queue already wakes the reader.
+        return len(channels)
 
     def set_metrics_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
         self._metrics_provider = provider
@@ -222,15 +281,30 @@ class PresenceHub:
             self._user_handlers.pop(user_id, None)
 
         self._clear_db_user(user_id)
+        self.revoke_live_user(user_id, reason)
         notice = json.dumps({"type": "force_logout", "reason": reason}, ensure_ascii=False)
         for client in clients:
+            # Stop any resource owned by the connection before scheduling the
+            # socket close.  CameraIngestWebSocketHandler owns a live task;
+            # waiting for Tornado's later on_close callback leaves a window in
+            # which the task is still observable as running after revocation.
+            # This method only changes the task state and is safe to call from
+            # the revocation thread; actual socket I/O remains on the handler's
+            # event loop below.
+            try:
+                stop_owned = getattr(client.handler, "stop_owned_task_sync", None)
+                if stop_owned is not None:
+                    stop_owned()
+            except Exception:
+                pass
+
             def _close_client(c: ConnectedClient = client) -> None:
                 try:
-                    if getattr(c.handler, "ws_connection", None) is not None:
+                    if hasattr(c.handler, "force_close_sync"):
+                        c.handler.force_close_sync(notice)
+                    elif getattr(c.handler, "ws_connection", None) is not None:
                         c.handler.write_message(notice)
                         c.handler.close(code=4003, reason="account_disabled")
-                    elif hasattr(c.handler, "force_close_sync"):
-                        c.handler.force_close_sync(notice)
                 except Exception:
                     pass
 

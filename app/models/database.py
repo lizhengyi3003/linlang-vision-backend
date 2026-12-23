@@ -12,11 +12,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import AppSettings, DEFAULT_SYSTEM_PROMPT
 from app.models.entities import (
+    AppLiveSchema,
     AppPersonnelSchema,
     ArchiveTerm,
     AuditLog,
     Base,
     LlmConfig,
+    LiveAlert,
     ModelVersion,
     SystemConfig,
     User,
@@ -26,6 +28,7 @@ from app.models.entities import (
 
 class DatabaseManager:
     PERSONNEL_SCHEMA_VERSION = 1
+    LIVE_SCHEMA_VERSION = 1
     PERSONNEL_TABLES = frozenset({
         "app_personnel_schema", "archive_subjects", "archive_terms",
         "archive_profiles", "archive_tags", "archive_photos",
@@ -34,6 +37,7 @@ class DatabaseManager:
         "archive_terms": "uq_archive_term_name",
         "archive_photos": "uq_archive_photo_digest",
     }
+    LIVE_TABLES = frozenset({"app_live_schema", "live_alerts"})
     PERSONNEL_TYPES = (
         ("person_type_internal", "编内"),
         ("person_type_external", "编外"),
@@ -81,6 +85,23 @@ class DatabaseManager:
 
     def init_db(self, hash_password_fn, encrypt_secret_fn) -> None:
         existing_tables = set(inspect(self.engine).get_table_names())
+        live_tables = {name for name in existing_tables if name.startswith("app_live_") or name.startswith("live_")}
+        if "app_live_schema" in existing_tables:
+            if live_tables != self.LIVE_TABLES:
+                raise RuntimeError("实时告警 schema 表集合不完整或包含未知表，拒绝初始化")
+            inspector = inspect(self.engine)
+            for table_name in self.LIVE_TABLES:
+                columns = {column["name"] for column in inspector.get_columns(table_name)}
+                expected = set(Base.metadata.tables[table_name].columns.keys())
+                if columns != expected:
+                    raise RuntimeError(f"实时告警 schema 表结构不匹配：{table_name}")
+            with self.engine.connect() as connection:
+                rows = connection.execute(text("SELECT id, version FROM app_live_schema ORDER BY id")).all()
+            if len(rows) != 1 or rows[0][0] != 1 or type(rows[0][1]) is not int or rows[0][1] != self.LIVE_SCHEMA_VERSION:
+                raise RuntimeError("当前 app 实时告警 schema 版本无效或没有已批准的升级路径")
+        elif live_tables:
+            raise RuntimeError("发现没有版本标记的实时告警表，拒绝自动认领或补齐")
+
         marker_name = AppPersonnelSchema.__tablename__
         prior_version = None
         personnel_tables = {
@@ -120,6 +141,20 @@ class DatabaseManager:
 
         Base.metadata.create_all(self.engine)
         with self.session() as db:
+            live_marker = db.get(AppLiveSchema, 1)
+            if live_marker is None:
+                db.add(AppLiveSchema(id=1, version=self.LIVE_SCHEMA_VERSION))
+                # Existing hit rows are real detections but have never been reviewed
+                # in this app. Import only as pending overlays with unknown mode.
+                db.execute(text(
+                    "INSERT OR IGNORE INTO live_alerts "
+                    "(id, item_id, mode, state, revision, review_note, created_at) "
+                    "SELECT lower(hex(randomblob(16))), id, 'unknown', 'pending', 1, '', created_at "
+                    "FROM screening_items WHERE status='hit'"
+                ))
+            elif live_marker.version != self.LIVE_SCHEMA_VERSION:
+                raise RuntimeError("当前 app 实时告警 schema 没有已批准的升级路径")
+
             marker = db.get(AppPersonnelSchema, 1)
             if marker is None:
                 marker = AppPersonnelSchema(id=1, version=self.PERSONNEL_SCHEMA_VERSION)
