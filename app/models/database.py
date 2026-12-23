@@ -7,11 +7,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import AppSettings, DEFAULT_SYSTEM_PROMPT
 from app.models.entities import (
+    AppPersonnelSchema,
+    ArchiveTerm,
     AuditLog,
     Base,
     LlmConfig,
@@ -23,6 +25,21 @@ from app.models.entities import (
 
 
 class DatabaseManager:
+    PERSONNEL_SCHEMA_VERSION = 1
+    PERSONNEL_TABLES = frozenset({
+        "app_personnel_schema", "archive_subjects", "archive_terms",
+        "archive_profiles", "archive_tags", "archive_photos",
+    })
+    PERSONNEL_UNIQUE_INDEXES = {
+        "archive_terms": "uq_archive_term_name",
+        "archive_photos": "uq_archive_photo_digest",
+    }
+    PERSONNEL_TYPES = (
+        ("person_type_internal", "编内"),
+        ("person_type_external", "编外"),
+        ("person_type_visitor", "临时来访"),
+        ("person_type_other", "其他"),
+    )
     def __init__(self, settings: AppSettings) -> None:
         self.settings = settings
         self.settings.ensure_dirs()
@@ -63,8 +80,59 @@ class DatabaseManager:
             db.close()
 
     def init_db(self, hash_password_fn, encrypt_secret_fn) -> None:
+        existing_tables = set(inspect(self.engine).get_table_names())
+        marker_name = AppPersonnelSchema.__tablename__
+        prior_version = None
+        personnel_tables = {
+            name for name in existing_tables
+            if name.startswith("archive_") or name.startswith("app_personnel_")
+        }
+        if marker_name in existing_tables:
+            if personnel_tables != self.PERSONNEL_TABLES:
+                raise RuntimeError("人员档案 schema 表集合不完整或包含未知表，拒绝初始化")
+            inspector = inspect(self.engine)
+            for table_name in self.PERSONNEL_TABLES:
+                columns = {column["name"] for column in inspector.get_columns(table_name)}
+                expected = set(Base.metadata.tables[table_name].columns.keys())
+                if columns != expected:
+                    raise RuntimeError(f"人员档案 schema 表结构不匹配：{table_name}")
+            with self.engine.connect() as connection:
+                for table_name, index_name in self.PERSONNEL_UNIQUE_INDEXES.items():
+                    indexes = connection.exec_driver_sql(f'PRAGMA index_list("{table_name}")').all()
+                    if not any(row[1] == index_name and row[2] == 1 for row in indexes):
+                        raise RuntimeError(f"人员档案 schema 唯一索引缺失：{table_name}")
+            with self.engine.connect() as connection:
+                rows = connection.execute(text(
+                    "SELECT id, version FROM app_personnel_schema ORDER BY id"
+                )).all()
+            if len(rows) != 1 or rows[0][0] != 1:
+                raise RuntimeError("人员档案 schema 版本记录缺失或无效")
+            prior_version = rows[0][1]
+            if type(prior_version) is not int or prior_version > self.PERSONNEL_SCHEMA_VERSION:
+                raise RuntimeError("应用 schema 版本更新于当前代码，拒绝初始化")
+            if prior_version < 0:
+                raise RuntimeError("应用 schema 版本无效")
+        else:
+            if personnel_tables:
+                raise RuntimeError("发现没有版本标记的人员档案表，拒绝自动认领或补齐")
+            if existing_tables and not {"users", "user_sessions", "screening_tasks"} <= existing_tables:
+                raise RuntimeError("现有 SQLite 文件不是可识别的应用数据库，拒绝添加人员档案 schema")
+
         Base.metadata.create_all(self.engine)
         with self.session() as db:
+            marker = db.get(AppPersonnelSchema, 1)
+            if marker is None:
+                marker = AppPersonnelSchema(id=1, version=self.PERSONNEL_SCHEMA_VERSION)
+                db.add(marker)
+                if db.scalar(select(ArchiveTerm.id).limit(1)) is None:
+                    db.add_all([
+                        ArchiveTerm(id=term_id, kind="person_type", name=name, name_key=name,
+                                    parent_id=None, enabled=True)
+                        for term_id, name in self.PERSONNEL_TYPES
+                    ])
+            elif marker.version != self.PERSONNEL_SCHEMA_VERSION:
+                raise RuntimeError("当前 app 人员档案 schema 版本没有已批准的升级路径")
+
             # 1. 默认系统配置
             if db.get(SystemConfig, 1) is None:
                 db.add(SystemConfig(

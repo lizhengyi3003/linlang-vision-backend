@@ -112,6 +112,7 @@ def admin_annotations_page(request: Request):
 
 
 @router.post("/api/auth/login")
+@router.post("/api/login")
 def api_login(payload: LoginPayload, request: Request, response: Response):
     container = get_container(request)
     user, err = container.security.authenticate(payload.username, payload.password)
@@ -136,6 +137,7 @@ def api_login(payload: LoginPayload, request: Request, response: Response):
 
 
 @router.post("/api/auth/logout")
+@router.post("/api/logout")
 def api_logout(request: Request, response: Response, actor: AuthUser = Depends(require_user)):
     container = get_container(request)
     container.security.logout(actor.session_token, actor=actor)
@@ -160,6 +162,23 @@ def api_me(request: Request, actor: AuthUser = Depends(require_user)):
         "ws_public_base": container.settings.ws_public_base,
         "ws_token_query_enabled": container.settings.ws_token_query_enabled,
         "system_config": container.admin.get_system_config(),
+    }
+
+
+@router.get("/api/me")
+def api_compat_me(actor: AuthUser = Depends(require_user)):
+    """PR5 projection over the current app identity; never creates a legacy session."""
+    from app.services.personnel_service import CAPABILITIES
+
+    permissions = CAPABILITIES.get(actor.role)
+    if permissions is None:
+        raise HTTPException(status_code=403, detail="当前账号角色不受支持")
+    return {
+        "id": str(actor.id),
+        "username": actor.username,
+        "role": actor.role,
+        "role_id": actor.role,
+        "permissions": sorted(permissions),
     }
 
 
