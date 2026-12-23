@@ -31,6 +31,7 @@ from app.models.entities import (
     now_ts,
 )
 from app.services.office_service import OfficeService
+from app.services.account_compat_service import _authorize, _ensure_admin_remains, _write
 from app.services.presence_service import PresenceHub
 from app.services.security_service import AuthUser, SecurityService
 from app.services.vision_service import VisionService
@@ -99,11 +100,13 @@ class AdminService:
             raise ValueError("角色仅支持管理员或普通关员")
         if not password or len(password) < 6:
             raise ValueError("初始密码不能为空且不少于 6 位")
+        password_hash = self.security.hash_password(password)
         try:
-            with self.db.session() as db:
+            with _write(self.db) as db:
+                current = _authorize(db, actor)
                 row = User(
                     username=uname,
-                    password_hash=self.security.hash_password(password),
+                    password_hash=password_hash,
                     role=role,
                     enabled=True,
                 )
@@ -111,60 +114,68 @@ class AdminService:
                 db.flush()
                 self.db.record_audit(
                     db,
-                    actor_id=actor.id,
-                    actor_name=actor.username,
+                    actor_id=current.id,
+                    actor_name=current.username,
                     action="account.create",
                     target=uname,
                     detail={"role": role},
                 )
-                out = self._serialize_user(row, actor.id)
+                out = self._serialize_user(row, current.id)
         except IntegrityError as exc:
             raise ValueError("用户名已存在，请使用其他用户名") from exc
         self.presence.broadcast_metrics()
         return out
 
     def reset_password(self, actor: AuthUser, target_user_id: int, new_password: str) -> dict[str, Any]:
-        if target_user_id == actor.id:
-            raise ValueError("当前登录账号不可在此重置密码")
         if not new_password or len(new_password) < 6:
             raise ValueError("新密码不能为空且不少于 6 位")
-        with self.db.session() as db:
+        password_hash = self.security.hash_password(new_password)
+        with _write(self.db) as db:
+            current = _authorize(db, actor)
+            if target_user_id == current.id:
+                raise ValueError("当前登录账号不可在此重置密码")
             row = db.get(User, target_user_id)
             if row is None:
                 raise ValueError("账号不存在")
-            row.password_hash = self.security.hash_password(new_password)
+            row.password_hash = password_hash
             row.updated_at = now_ts()
+            self.security.revoke_all_user_sessions(db, row.id)
             self.db.record_audit(
                 db,
-                actor_id=actor.id,
-                actor_name=actor.username,
+                actor_id=current.id,
+                actor_name=current.username,
                 action="account.reset_password",
                 target=row.username,
             )
-            return self._serialize_user(row, actor.id)
+            out = self._serialize_user(row, current.id)
+        self.presence.force_disconnect_user(target_user_id, reason="账号密码已更新，请重新登录")
+        return out
 
     def set_user_enabled(self, actor: AuthUser, target_user_id: int, enabled: bool) -> dict[str, Any]:
-        if target_user_id == actor.id and not enabled:
-            raise ValueError("当前登录的管理员账号不可被禁用或强制下线")
-        with self.db.session() as db:
+        with _write(self.db) as db:
+            current = _authorize(db, actor)
+            if target_user_id == current.id and not enabled:
+                raise ValueError("当前登录的管理员账号不可被禁用或强制下线")
             row = db.get(User, target_user_id)
             if row is None:
                 raise ValueError("账号不存在")
+            _ensure_admin_remains(db, row, role=row.role, enabled=enabled)
+            revoke_sessions = row.enabled != enabled or not enabled
             row.enabled = bool(enabled)
             row.updated_at = now_ts()
-            if not row.enabled:
+            if revoke_sessions:
                 self.security.revoke_all_user_sessions(db, row.id)
             self.db.record_audit(
                 db,
-                actor_id=actor.id,
-                actor_name=actor.username,
+                actor_id=current.id,
+                actor_name=current.username,
                 action="account.enable" if enabled else "account.disable",
                 target=row.username,
             )
-            out = self._serialize_user(row, actor.id)
+            out = self._serialize_user(row, current.id)
 
-        if not enabled:
-            self.presence.force_disconnect_user(target_user_id)
+        if revoke_sessions:
+            self.presence.force_disconnect_user(target_user_id, reason="账号状态已更新，请重新登录")
         else:
             self.presence.broadcast_metrics()
         return out

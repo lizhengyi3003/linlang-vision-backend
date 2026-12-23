@@ -17,6 +17,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import AppSettings, load_settings
 from app.controllers import (
+    account_compat_controller,
     admin_controller,
     agent_controller,
     auth_controller,
@@ -150,6 +151,7 @@ def create_fastapi_app(container: AppContainer | None = None) -> FastAPI:
 
     for router in (
         auth_controller.router,
+        account_compat_controller.router,
         screening_controller.router,
         flow_controller.router,
         office_controller.router,
