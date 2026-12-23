@@ -87,9 +87,19 @@ must re-read rather than assume a failed response means no commit. Revoked
 sessions remain invalid in the database. No background retry or new event
 delivery guarantee is introduced.
 
-The new guard applies to these compatibility writes. This package does not
-retrofit all older native admin writers with a new concurrency/authorization
-policy or claim a cross-entrypoint last-admin invariant they did not provide.
+Native account creation, password reset and status changes now share the same
+write transaction and live actor/session checks. They retain native response
+shapes and username/password policy, including self-disable/self-reset refusal.
+Native password reset revokes all target sessions in its audit transaction;
+an actual enabled-state change also revokes sessions (including re-enabling, so
+old credentials do not silently resume a session). Presence cleanup follows
+commit. A captured native `AuthUser` cannot be reused after a compatibility
+demotion/disable/reset, and a captured compatibility actor cannot write after
+a native reset/disable. Unauthorized late requests are 401/403 rather than
+successful writes. Both entrypoints obtain `BEGIN IMMEDIATE` before validating
+the actor and checking that a role/status change leaves an enabled admin, so
+mixed writers cannot race past each other's administrator count or revocation.
+No guard is claimed for direct SQL or unrelated administrative operations.
 
 ## Frontend alignment and remaining boundaries
 
@@ -108,7 +118,10 @@ all legacy SPA features or identity-template rebuilding are implemented.
 real HTTP TestClient requests and existing authentication. It covers exact
 shapes, initial disablement, native policy, authorization/expiry races,
 concurrent unique creation and last-admin demotion, rollback, session
-revocation, existing presence hooks and native Jinja/auth isolation. It does
-not use production accounts or databases, load models, deploy, migrate or prove
+revocation, existing presence hooks and native Jinja/auth isolation. They also
+cover controlled and simultaneous mixed-entrypoint races, HTTP dependency
+revocation, native hashing-time revocation and transaction/notification faults.
+The original focused tests remain unchanged. These tests do not use production
+accounts or databases, load models, deploy, migrate or prove
 production availability. Local validation uses an existing private CPU test
 environment; natural hosted CI supplies the Linux Python 3.12 regression.

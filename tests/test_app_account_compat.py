@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -398,6 +398,226 @@ class AccountCompatTests(unittest.TestCase):
             login = native.post("/api/auth/login", json={"username": "admin", "password": "admin123456"})
             self.assertIs(type(login.json()["id"]), int)
             self.assertNotIn("permissions", login.json())
+
+    def test_compat_revocation_prevents_all_late_native_account_writes(self):
+        target_id = self._native_user("untouched")
+        for change in ("demote", "disable", "password"):
+            actor_name = "late-native-" + change
+            actor_id = self._native_user(actor_name, "admin")
+            client = self._login(actor_name)
+            old_actor = self.container.security.get_user_by_token(client.cookies[SESSION_COOKIE])
+            payload = ({"role_id": "officer"} if change == "demote" else
+                       {"enabled": False} if change == "disable" else
+                       {"password": secrets.token_urlsafe(18)})
+            self._service().update(self.actor, str(actor_id), payload)
+            for operation in ("create", "reset", "disable"):
+                with self.subTest(change=change, operation=operation):
+                    before = self._snapshot()
+                    with self.assertRaises(HTTPException) as caught:
+                        self._native_operation(operation, old_actor, target_id)
+                    self.assertEqual(caught.exception.status_code, 401)
+                    self.assertEqual(self._snapshot(), before)
+
+    def _native_operation(self, operation, actor, target_id):
+        admin = self.container.admin
+        if operation == "create":
+            return admin.create_user(actor, username="late-created-" + secrets.token_hex(4), role="officer",
+                                     password=secrets.token_urlsafe(18))
+        if operation == "reset":
+            return admin.reset_password(actor, target_id, secrets.token_urlsafe(18))
+        return admin.set_user_enabled(actor, target_id, False)
+
+    def test_native_reset_or_disable_prevents_late_compat_writes(self):
+        target_id = self._native_user("untouched")
+        for change in ("reset", "disable"):
+            actor_name = "late-compat-" + change
+            actor_id = self._native_user(actor_name, "admin")
+            client = self._login(actor_name)
+            old_actor = self.container.security.get_user_by_token(client.cookies[SESSION_COOKIE])
+            self._native_operation(change, self.actor, actor_id)
+            for operation in ("create", "update"):
+                with self.subTest(change=change, operation=operation):
+                    before = self._snapshot()
+                    with self.assertRaises(HTTPException) as caught:
+                        if operation == "create":
+                            self._service().create(old_actor, {"username": "compat-late",
+                                "role_id": "officer", "password": secrets.token_urlsafe(18)})
+                        else:
+                            self._service().update(old_actor, str(target_id), {"enabled": False})
+                    self.assertEqual(caught.exception.status_code, 401)
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_mixed_entrypoint_last_admin_cannot_be_removed_by_old_actor(self):
+        other_id = self._native_user("remaining-admin", "admin")
+        other = self._login("remaining-admin")
+        other_actor = self.container.security.get_user_by_token(other.cookies[SESSION_COOKIE])
+        self._service().update(other_actor, self.admin_id, {"enabled": False})
+        before = self._snapshot()
+        with self.assertRaises(HTTPException) as caught:
+            self.container.admin.set_user_enabled(self.actor, other_id, False)
+        self.assertEqual(caught.exception.status_code, 401)
+        self.assertEqual(self._snapshot(), before)
+        with self.container.db.read_session() as db:
+            enabled = list(db.scalars(select(User.id).where(User.role == "admin", User.enabled.is_(True))))
+            self.assertEqual(enabled, [other_id])
+
+    def test_concurrent_mixed_requests_with_native_continuation_after_compat_demotion(self):
+        other_id = self._native_user("concurrent-native", "admin")
+        other = self._login("concurrent-native")
+        old_native = self.container.security.get_user_by_token(other.cookies[SESSION_COOKIE])
+        captured = Event()
+        committed = Event()
+        def late_native():
+            captured.set()
+            self.assertTrue(committed.wait(timeout=5))
+            try:
+                self.container.admin.set_user_enabled(old_native, self.actor.id, False)
+                return 200
+            except HTTPException as exc:
+                return exc.status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            late = pool.submit(late_native)
+            self.assertTrue(captured.wait(timeout=5))
+            try:
+                changed = pool.submit(self._service().update, self.actor, str(other_id), {"role_id": "officer"})
+                self.assertEqual(changed.result(timeout=5)["role_id"], "officer")
+            finally:
+                committed.set()
+            self.assertEqual(late.result(timeout=5), 401)
+        with self.container.db.read_session() as db:
+            self.assertTrue(db.get(User, self.actor.id).enabled)
+            self.assertEqual(db.get(User, other_id).role, "officer")
+
+    def test_native_reset_revokes_all_sessions_before_postcommit_disconnect(self):
+        target_id = self._native_user()
+        clients = [self._login(), self._login()]
+        tokens = [c.cookies[SESSION_COOKIE] for c in clients]
+        password = secrets.token_urlsafe(18)
+        def disconnected(user_id, **kwargs):
+            self.assertEqual(user_id, target_id)
+            with self.container.db.read_session() as db:
+                self.assertTrue(self.container.security.verify_password(password, db.get(User, target_id).password_hash))
+                self.assertTrue(all(db.get(UserSession, token).revoked for token in tokens))
+        with patch.object(self.container.presence, "force_disconnect_user", side_effect=disconnected) as notify:
+            result = self.container.admin.reset_password(self.actor, target_id, password)
+            notify.assert_called_once()
+        self.assertEqual(result["id"], target_id)
+        for client in clients:
+            self.assertEqual(client.get("/api/me").status_code, 401)
+        self._login(password=password)
+
+    def test_native_mutations_recheck_expired_identity_and_reject_unknown_actor(self):
+        target_id = self._native_user()
+        with self.container.db.session() as db:
+            db.get(UserSession, self.actor.session_token).expires_at = 0
+        for actor in (self.actor, replace(self.actor, role="future")):
+            for operation in ("create", "reset", "disable"):
+                with self.subTest(role=actor.role, operation=operation):
+                    before = self._snapshot()
+                    with self.assertRaises(HTTPException) as caught:
+                        self._native_operation(operation, actor, target_id)
+                    self.assertIn(caught.exception.status_code, (401, 403))
+                    self.assertEqual(self._snapshot(), before)
+
+    def test_native_all_account_audit_failures_roll_back_without_notification(self):
+        target_id = self._native_user()
+        self._login()
+        for operation in ("create", "reset", "disable"):
+            with self.subTest(operation=operation):
+                before = self._snapshot()
+                with patch.object(self.container.db, "record_audit", side_effect=RuntimeError("native audit failure")), \
+                        patch.object(self.container.presence, "force_disconnect_user") as notify:
+                    with self.assertRaisesRegex(RuntimeError, "native audit failure"):
+                        self._native_operation(operation, self.actor, target_id)
+                    notify.assert_not_called()
+                self.assertEqual(self._snapshot(), before)
+
+    def test_native_preparation_rechecks_session_revoked_during_hash(self):
+        target_id = self._native_user()
+        real_hash = self.container.security.hash_password
+        for operation in ("create", "reset"):
+            with self.subTest(operation=operation):
+                with self.container.db.session() as db:
+                    db.get(UserSession, self.actor.session_token).revoked = False
+                before = self._snapshot()
+                def revoked_hash(password):
+                    result = real_hash(password)
+                    with self.container.db.session() as db:
+                        db.get(UserSession, self.actor.session_token).revoked = True
+                    return result
+                with patch.object(self.container.security, "hash_password", side_effect=revoked_hash):
+                    with self.assertRaises(HTTPException) as caught:
+                        self._native_operation(operation, self.actor, target_id)
+                self.assertEqual(caught.exception.status_code, 401)
+                after = self._snapshot()
+                self.assertEqual(after[0], before[0])
+                self.assertEqual(after[2], before[2])
+
+    def test_native_http_requests_recheck_revocation_after_dependency(self):
+        from app.controllers import admin_controller
+        target_id = self._native_user()
+        def revoke_after_dependency(request):
+            with self.container.db.session() as db:
+                db.get(UserSession, self.actor.session_token).revoked = True
+            return self.container
+        for method, url, payload in (
+            ("POST", "/api/admin/users", {"username": "not-created-http", "role": "officer", "password": secrets.token_urlsafe(18)}),
+            ("POST", f"/api/admin/users/{target_id}/reset-password", {"password": secrets.token_urlsafe(18)}),
+            ("PUT", f"/api/admin/users/{target_id}/status", {"enabled": False}),
+        ):
+            with self.subTest(url=url):
+                with self.container.db.session() as db:
+                    db.get(UserSession, self.actor.session_token).revoked = False
+                before = self._snapshot()
+                with patch.object(admin_controller, "get_container", side_effect=revoke_after_dependency):
+                    response = self.client.request(method, url, json=payload)
+                self.assertEqual(response.status_code, 401, response.text)
+                after = self._snapshot()
+                self.assertEqual(after[0], before[0])
+                self.assertEqual(after[2], before[2])
+
+    def test_simultaneous_native_and_compat_writers_cannot_remove_both_admins(self):
+        other_id = self._native_user("other-mixed-admin", "admin")
+        other = self._login("other-mixed-admin")
+        other_actor = self.container.security.get_user_by_token(other.cookies[SESSION_COOKIE])
+        barrier = Barrier(2)
+        def remove_other(entry):
+            barrier.wait(timeout=5)
+            try:
+                if entry == "native":
+                    self.container.admin.set_user_enabled(self.actor, other_id, False)
+                else:
+                    self._service().update(other_actor, self.admin_id, {"role_id": "officer"})
+                return 200
+            except HTTPException as exc:
+                return exc.status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(remove_other, ("native", "compat")))
+        self.assertEqual(results, [200, 401])
+        with self.container.db.read_session() as db:
+            enabled = list(db.scalars(select(User.id).where(User.role == "admin", User.enabled.is_(True))))
+            self.assertEqual(len(enabled), 1)
+
+    def test_native_postcommit_notification_failure_does_not_undo_commit(self):
+        for operation in ("reset", "disable"):
+            with self.subTest(operation=operation):
+                name = "notification-" + operation
+                target_id = self._native_user(name)
+                client = self._login(name)
+                token = client.cookies[SESSION_COOKIE]
+                before = self._snapshot()
+                with patch.object(self.container.presence, "force_disconnect_user", side_effect=RuntimeError("notification failure")):
+                    with self.assertRaisesRegex(RuntimeError, "notification failure"):
+                        self._native_operation(operation, self.actor, target_id)
+                after = self._snapshot()
+                self.assertEqual(len(after[2]), len(before[2]) + 1)
+                with self.container.db.read_session() as db:
+                    self.assertTrue(db.get(UserSession, token).revoked)
+                    row = db.get(User, target_id)
+                    if operation == "disable":
+                        self.assertFalse(row.enabled)
+                    else:
+                        self.assertFalse(self.container.security.verify_password("target123456", row.password_hash))
 
 
 if __name__ == "__main__":

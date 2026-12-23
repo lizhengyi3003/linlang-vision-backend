@@ -66,6 +66,15 @@ def _view(user: User) -> dict:
             "role_id": user.role, "enabled": bool(user.enabled)}
 
 
+def _ensure_admin_remains(db: Session, row: User, *, role: str, enabled: bool) -> None:
+    """Shared by both account entrypoints while holding the SQLite write lock."""
+    if row.role == "admin" and row.enabled and (role != "admin" or not enabled):
+        count = db.scalar(select(func.count()).select_from(User)
+                          .where(User.role == "admin", User.enabled.is_(True)))
+        if count <= 1:
+            raise HTTPException(409, "必须保留至少一个启用的管理员账号")
+
+
 def _validate(payload: dict, *, create: bool) -> dict:
     if type(payload) is not dict or payload.keys() - ACCOUNT_FIELDS:
         raise HTTPException(422, "账号请求字段无效")
@@ -158,11 +167,7 @@ class AccountCompatService:
                     raise HTTPException(400, "当前登录的管理员账号不可被禁用或强制下线")
                 if password_hash is not None:
                     raise HTTPException(400, "当前登录账号不可在此重置密码")
-            if row.role == "admin" and row.enabled and (role != "admin" or not enabled):
-                count = db.scalar(select(func.count()).select_from(User)
-                                  .where(User.role == "admin", User.enabled.is_(True)))
-                if count <= 1:
-                    raise HTTPException(409, "必须保留至少一个启用的管理员账号")
+            _ensure_admin_remains(db, row, role=role, enabled=enabled)
             changes = []
             if role != row.role:
                 row.role = role
