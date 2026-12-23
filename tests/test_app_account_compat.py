@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -146,6 +147,7 @@ class AccountCompatTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
     def test_combined_update_commits_role_status_password_and_audit_together(self):
+        replacement_password = secrets.token_urlsafe(18)
         target_id = self._native_user()
         target = self._login()
         token = target.cookies[SESSION_COOKIE]
@@ -157,18 +159,18 @@ class AccountCompatTests(unittest.TestCase):
                 self.assertEqual(user.role, "admin")
                 self.assertFalse(user.enabled)
                 self.assertTrue(db.get(UserSession, token).revoked)
-                self.assertTrue(self.container.security.verify_password("updated123", user.password_hash))
+                self.assertTrue(self.container.security.verify_password(replacement_password, user.password_hash))
             notifications.append(user_id)
         with patch.object(self.container.presence, "force_disconnect_user", side_effect=disconnected):
             response = self.client.put(f"/api/accounts/{target_id}", json={
-                "username": "target", "role_id": "admin", "enabled": False, "password": "updated123"})
+                "username": "target", "role_id": "admin", "enabled": False, "password": replacement_password})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"id": str(target_id), "username": "target", "role_id": "admin", "enabled": False})
         self.assertEqual(notifications, [target_id])
         after = self._snapshot()
         self.assertEqual(len(after[2]), len(before[2]) + 1)
         self.assertEqual(after[2][-1][1], "account.update")
-        self.assertNotIn("updated123", after[2][-1][3])
+        self.assertNotIn(replacement_password, after[2][-1][3])
         self.assertNotIn(token, after[2][-1][3])
         self.assertEqual(target.get("/api/me").status_code, 401)
 
