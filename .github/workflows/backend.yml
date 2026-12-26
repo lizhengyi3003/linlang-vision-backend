@@ -258,7 +258,7 @@ jobs:
               raise SystemExit("release_pack:failed") from None
           # END RELEASE_PACK_PYTHON
           PY
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: ${{ steps.package.outputs.release_dir }}/
@@ -309,7 +309,7 @@ jobs:
           print("Prepared application source; no activation performed.")
           PY
           printf 'release_dir=%s\nartifact_name=app-%s-%s-%s\n' "$directory" "$SOURCE_SHA" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.app_package.outputs.artifact_name }}
           path: ${{ steps.app_package.outputs.release_dir }}/
